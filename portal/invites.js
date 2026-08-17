@@ -3,9 +3,9 @@ const $ = (id) => document.getElementById(id);
 function ok(id, msg){ const el=$(id); if(el) el.textContent = msg||""; }
 function err(id, msg){ const el=$(id); if(el) el.textContent = msg||""; }
 
-function getToken() { return localStorage.getItem("qm_token") || ""; }
+function getToken() { return sessionStorage.getItem("qm_token") || ""; }
 function getUser() {
-  try { return JSON.parse(localStorage.getItem("qm_user") || "null"); }
+  try { return JSON.parse(sessionStorage.getItem("qm_user") || "null"); }
   catch { return null; }
 }
 function requireAdminOrBounce() {
@@ -178,8 +178,8 @@ async function refreshRecent() {
   });
 
   $("btnLogout")?.addEventListener("click", () => {
-    localStorage.removeItem("qm_token");
-    localStorage.removeItem("qm_user");
+    sessionStorage.removeItem("qm_token");
+    sessionStorage.removeItem("qm_user");
     window.location.href = "/portal/index.html";
   });
 

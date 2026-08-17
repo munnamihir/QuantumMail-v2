@@ -1,72 +1,57 @@
-export function b64ToBytes(b64) {
+export function b64ToBytes(value) {
+  let b64 = String(value || "").replace(/-/g, "+").replace(/_/g, "/");
+  while (b64.length % 4) b64 += "=";
   const bin = atob(b64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return bytes;
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
 }
 
 export function bytesToB64(bytes) {
   let bin = "";
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  for (let i = 0; i < arr.length; i += 0x8000) {
+    bin += String.fromCharCode(...arr.subarray(i, i + 0x8000));
+  }
   return btoa(bin);
 }
 
-export function bytesToB64Url(bytes) {
-  return bytesToB64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
-export function b64UrlToBytes(b64url) {
-  let b64 = String(b64url || "").replace(/-/g, "+").replace(/_/g, "/");
-  while (b64.length % 4) b64 += "=";
-  return b64ToBytes(b64);
-}
-
-export async function exportPublicSpkiB64(publicKey) {
-  const spki = await crypto.subtle.exportKey("spki", publicKey);
-  return bytesToB64(new Uint8Array(spki));
-}
-
-export async function importPublicSpkiB64(publicKeySpkiB64) {
-  const spkiBytes = b64ToBytes(publicKeySpkiB64);
+export async function importPublicJwk(publicJwk) {
+  if (!publicJwk || publicJwk.kty !== "RSA") throw new Error("Invalid recipient encryption key.");
   return crypto.subtle.importKey(
-    "spki",
-    spkiBytes,
+    "jwk", publicJwk,
     { name: "RSA-OAEP", hash: "SHA-256" },
-    true,
+    false,
     ["encrypt"]
   );
 }
 
-export async function aesEncrypt(plaintext, aadText = "outlook") {
-  const dek = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+export async function aesEncrypt(plaintext, aadText = "quantummail:v3") {
+  const rawDek = crypto.getRandomValues(new Uint8Array(32));
+  const key = await crypto.subtle.importKey("raw", rawDek, { name: "AES-GCM" }, false, ["encrypt"]);
   const iv = crypto.getRandomValues(new Uint8Array(12));
-
-  const ptBytes = new TextEncoder().encode(String(plaintext || ""));
-  const aadBytes = new TextEncoder().encode(String(aadText || ""));
-
+  const aad = new TextEncoder().encode(String(aadText || "quantummail:v3"));
   const ct = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv, additionalData: aadBytes },
-    dek,
-    ptBytes
+    { name: "AES-GCM", iv, additionalData: aad, tagLength: 128 },
+    key,
+    new TextEncoder().encode(String(plaintext || ""))
   );
-
-  const rawDek = new Uint8Array(await crypto.subtle.exportKey("raw", dek));
-  return {
-    ivB64Url: bytesToB64Url(iv),
-    ctB64Url: bytesToB64Url(new Uint8Array(ct)),
-    aad: aadText,
-    rawDek
-  };
+  return { iv: bytesToB64(iv), ciphertext: bytesToB64(new Uint8Array(ct)), rawDek, aad: aadText };
 }
 
 export async function rsaWrapDek(recipientPublicKey, rawDekBytes) {
   const wrapped = await crypto.subtle.encrypt({ name: "RSA-OAEP" }, recipientPublicKey, rawDekBytes);
-  return bytesToB64Url(new Uint8Array(wrapped));
+  return bytesToB64(new Uint8Array(wrapped));
 }
 
-export async function encryptBytesWithRawDek(rawDekBytes, plainBytes) {
+export async function encryptBytesWithRawDek(rawDekBytes, plainBytes, aadText = "quantummail:v3") {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const key = await crypto.subtle.importKey("raw", rawDekBytes, { name: "AES-GCM" }, false, ["encrypt"]);
-  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plainBytes);
-  return { ivB64Url: bytesToB64Url(iv), ctB64Url: bytesToB64Url(new Uint8Array(ct)) };
+  const aad = new TextEncoder().encode(String(aadText || "quantummail:v3"));
+  const ct = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv, additionalData: aad, tagLength: 128 },
+    key,
+    plainBytes
+  );
+  return { iv: bytesToB64(iv), ciphertext: bytesToB64(new Uint8Array(ct)) };
 }

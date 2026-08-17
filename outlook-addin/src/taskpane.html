@@ -56,7 +56,7 @@
 
   <div class="card">
     <label>Server Base</label>
-    <input id="serverBase" type="text" value="https://quantummail-v2.onrender.com" />
+    <input id="serverBase" type="text" value="https://quantummail-v3.onrender.com" />
 
     <div class="row">
       <div>
@@ -72,13 +72,13 @@
     <label>Password</label>
     <input id="password" type="password" placeholder="••••••••••••" />
     <button id="btnLogin">Login</button>
-    <div class="muted">This uses your existing org username/password flow (no changes).</div>
+    <div class="muted">The add-in registers a per-device encryption key. Additional devices require approval from an already-trusted device.</div>
   </div>
 
   <div class="card">
-    <label>Recipients (only these users can decrypt)</label>
-    <input id="userSearch" type="text" placeholder="Search usernames..." />
-    <div class="muted" id="recipientsHint">Login to load org users.</div>
+    <label>Recipients (resolved from Outlook To / CC / BCC)</label>
+    <input id="userSearch" type="text" placeholder="Search organization users..." />
+    <div class="muted" id="recipientsHint">Login, address the Outlook message, then refresh to verify recipient encryption readiness.</div>
     <div class="list" id="usersList" style="display:none;"></div>
     <button id="btnReloadUsers" class="secondary" style="display:none;">Reload Users</button>
   </div>
@@ -90,7 +90,7 @@
 
     <button id="btnEncrypt">Encrypt & Insert Link</button>
     <div class="muted">
-      Reads the current email body, encrypts it + selected files, uploads ciphertext, then inserts the link.
+      Reads the current body and actual Outlook recipients, encrypts locally, uploads ciphertext only, then inserts the secure link.
     </div>
   </div>
 

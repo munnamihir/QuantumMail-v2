@@ -1,9 +1,9 @@
 // portal/audit.js
 const $ = (id) => document.getElementById(id);
 
-function getToken() { return localStorage.getItem("qm_token") || ""; }
+function getToken() { return sessionStorage.getItem("qm_token") || ""; }
 function getUser() {
-  try { return JSON.parse(localStorage.getItem("qm_user") || "null"); }
+  try { return JSON.parse(sessionStorage.getItem("qm_user") || "null"); }
   catch { return null; }
 }
 function requireAdminOrBounce() {

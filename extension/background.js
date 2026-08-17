@@ -1,640 +1,148 @@
-// extension/background.js (FINAL — ATTACHMENTS + FIXES, NOTHING REMOVED)
-
 import {
-  normalizeBase,
-  getSession,
-  setSession,
-  aesEncrypt,
-  aesDecrypt,
-  rsaWrapDek,
-  getOrCreateRsaKeypair,
-  ensureDeviceRegistered,
-  getDeviceId
+  normalizeBase,getSession,setSession,clearSession,apiJson,aesEncrypt,aesDecrypt,rsaWrapDek,getOrCreateRsaKeypair,
+  ensureDeviceRegistered,getDeviceId,getOrCreateDeviceIdForAccount,signDeviceText
 } from "./qm.js";
-import { deriveKek, storeKek } from "./qm.js";
+import {
+  setupRecoveryVault,startRecoveryRequest,getPendingRecovery,approveRecoveryRequest,finishRecoveryFetch
+} from "./qmVault.js";
 
-/* =========================
-   HELPERS
-========================= */
-function b64(bytes) {
-  return btoa(String.fromCharCode(...new Uint8Array(bytes)));
-}
+function b64(bytes){return btoa(String.fromCharCode(...new Uint8Array(bytes)));}
+function unb64(s){return Uint8Array.from(atob(String(s||"")),c=>c.charCodeAt(0));}
+function isMailUrl(url){return /^https:\/\/mail\.google\.com\//.test(url)||/^https:\/\/outlook\.(office\.com|live\.com)\//.test(url);}
 
-function unb64(s) {
-  return Uint8Array.from(atob(s), c => c.charCodeAt(0));
-}
-
-/* =========================
-   API HELPER
-========================= */
-async function apiJson(serverBase, path, { method = "GET", token = "", body = null } = {}) {
-  const base = normalizeBase(serverBase);
-  const deviceId = await getDeviceId();
-
-  const res = await fetch(`${base}${path}`, {
-    method,
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
-      "x-qm-device-id": deviceId
-    },
-    body: body ? JSON.stringify(body) : undefined
-  });
-
-  const text = await res.text();
-
-  let data;
+async function loginAndStoreSession({serverBase,orgId,username,password}){
+  const base=normalizeBase(serverBase);
+  const res=await fetch(`${base}/auth/login`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({orgId,username,password})});
+  const data=await res.json().catch(()=>({}));
+  if(!res.ok||!data.token) throw new Error(data.error||"Login failed");
+  const deviceId=await getOrCreateDeviceIdForAccount(data.user.orgId||orgId,data.user.userId);
+  await setSession({serverBase:base,token:data.token,user:data.user,deviceId});
   try {
-    data = JSON.parse(text);
-  } catch {
-    console.error("❌ API returned HTML:", text.slice(0, 200));
-    throw new Error("Invalid server response");
-  }
-  
-  if (!res.ok) throw new Error(data.error || "Request failed");
-
-  return data;
-}
-
-/* =========================
-   LOGIN
-========================= */
-async function loginAndStoreSession({ serverBase, orgId, username, password }) {
-  const base = normalizeBase(serverBase);
-  const kek = await deriveKek(password);
-  await storeKek(kek);
-  const res = await fetch(`${base}/auth/login`, {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({ orgId, username, password })
-  });
-
-  console.log("📡 LOGIN URL:", res.url);
-  console.log("📡 STATUS:", res.status);
-
-  const text = await res.text();
-
-  let data;
-  try {
-    data = JSON.parse(text);
+    const registration=await ensureDeviceRegistered(base,data.token,deviceId);
+    return {user:data.user,device:registration.device,requiresApproval:!!registration.requiresApproval};
   } catch (e) {
-    console.error("❌ Non-JSON response:", text.slice(0, 300));
-    throw new Error("Server returned HTML instead of JSON");
+    await clearSession();
+    throw e;
   }
-
-  if (!res.ok) {
-    throw new Error(data.error || "Login failed");
-  }
-
-  if (!data.token) {
-    throw new Error("Invalid login response");
-  }
-
-  await ensureDeviceRegistered(base, data.token, data.user.userId);
-
-  await setSession({
-    serverBase: base,
-    token: data.token,
-    user: data.user
-  });
-
-  return data;
 }
 
-/* =========================
-   MESSAGE ROUTER
-========================= */
-chrome.runtime.onMessage.addListener((msg, _, sendResponse) => {
-  (async () => {
-    try {
+async function recipientDirectory(session,userIds){
+  return apiJson(session.serverBase,"/api/devices/directory",{method:"POST",token:session.token,body:{user_ids:userIds}});
+}
 
-      /* LOGIN */
-      if (msg.type === "QM_LOGIN") {
-        await loginAndStoreSession(msg);
-        sendResponse({ ok: true });
-        return;
-      }
+async function encryptSelection(msg){
+  const s=await getSession();
+  if(!s?.token||!s?.user) throw new Error("Please sign in first");
+  const recipients=[...new Set((Array.isArray(msg.recipientUserIds)?msg.recipientUserIds:[]).map(String).filter(Boolean))];
+  if(!recipients.length) throw new Error("Select at least one recipient");
 
-      /* RECIPIENTS */
-      if (msg.type === "QM_RECIPIENTS") {
-        try {
-          const s = await getSession();
+  const [tab]=await chrome.tabs.query({active:true,currentWindow:true});
+  if(!tab?.id||!isMailUrl(String(tab.url||""))) throw new Error("Open Gmail or Outlook before encrypting");
+  const sel=await chrome.tabs.sendMessage(tab.id,{type:"QM_GET_SELECTION"});
+  const text=String(sel?.text||"").trim();
+  if(!text) throw new Error("Select message text in the compose window first");
 
-          if (!s?.token || !s?.serverBase) {
-            sendResponse({ ok: false, error: "Not logged in" });
-            return;
-          }
-
-          const usersOut = await apiJson(s.serverBase, "/org/users", {
-            token: s.token
-          });
-
-          const users = Array.isArray(usersOut?.users)
-            ? usersOut.users
-            : [];
-
-          sendResponse({
-            ok: true,
-            users: users.map(u => ({
-              userId: u.userId,
-              username: u.username,
-              hasKey: !!u.publicKeySpkiB64
-            }))
-          });
-
-        } catch (e) {
-          sendResponse({
-            ok: false,
-            error: e.message || "Failed to load users"
-          });
-        }
-
-        return;
-      }
-
-      /* LOAD DEVICES */
-      if (msg.type === "load_devices") {
-        const s = await getSession();
-
-        const data = await apiJson(s.serverBase, "/api/devices/list", {
-          token: s.token
-        });
-
-        sendResponse({ ok: true, payload: data });
-        return;
-      }
-
-      /* TRUST DEVICE */
-      if (msg.type === "trust_this_device") {
-        const s = await getSession();
-
-        await apiJson(s.serverBase, "/api/devices/trust", {
-          method: "POST",
-          token: s.token,
-          body: { device_id: msg.payload.device_id }
-        });
-
-        sendResponse({ ok: true });
-        return;
-      }
-
-      /* REVOKE DEVICE */
-      if (msg.type === "revoke_device") {
-        const s = await getSession();
-
-        await apiJson(s.serverBase, "/api/devices/revoke", {
-          method: "POST",
-          token: s.token,
-          body: { device_id: msg.payload.device_id }
-        });
-
-        sendResponse({ ok: true });
-        return;
-      }
-
-      /* =========================
-           START RECOVERY
-        ========================= */
-        if (msg.type === "QM_START_RECOVERY") {
-          const s = await getSession();
-        
-          const data = await apiJson(s.serverBase, "/api/recovery/start", {
-            method: "POST",
-            token: s.token
-          });
-        
-          sendResponse({ ok: true, payload: data });
-          return;
-        }
-        
-        /* =========================
-           LOAD PENDING REQUESTS
-        ========================= */
-        if (msg.type === "QM_LOAD_RECOVERY_PENDING") {
-          const s = await getSession();
-        
-          const data = await apiJson(s.serverBase, "/api/recovery/pending", {
-            token: s.token
-          });
-        
-          sendResponse({ ok: true, payload: data });
-          return;
-        }
-        
-        /* =========================
-           APPROVE RECOVERY (OTHER DEVICE)
-        ========================= */
-        if (msg.type === "QM_APPROVE_RECOVERY") {
-          const s = await getSession();
-        
-          const kp = await getOrCreateRsaKeypair(s.user.userId);
-          const privateJwk = await crypto.subtle.exportKey("jwk", kp.privateKey);
-        
-          const data = await apiJson(s.serverBase, "/api/recovery/approve", {
-            method: "POST",
-            token: s.token,
-            body: {
-              request_id: msg.requestId,
-              encrypted_private_key: btoa(JSON.stringify(privateJwk))
-            }
-          });
-        
-          sendResponse({ ok: true, payload: data });
-          return;
-        }
-        
-        /* =========================
-           FINISH RECOVERY
-        ========================= */
-        if (msg.type === "QM_FINISH_RECOVERY") {
-          const s = await getSession();
-        
-          const data = await apiJson(
-            s.serverBase,
-            `/api/recovery/finish/${msg.requestId}`,
-            { token: s.token }
-          );
-        
-          const privateJwk = JSON.parse(atob(data.encrypted_key));
-        
-          await chrome.storage.local.set({
-            [`qm_rsa_${s.user.userId}`]: {
-              privateJwk,
-              publicJwk: privateJwk
-            }
-          });
-        
-          sendResponse({ ok: true });
-          return;
-        }
-
-      /* =========================
-         ENCRYPT (FIXED)
-      ========================= */
-      if (msg.type === "QM_ENCRYPT_SELECTION") {
-        try {
-          const s = await getSession();
-
-          const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-
-          const sel = await chrome.tabs.sendMessage(tab.id, {
-            type: "QM_GET_SELECTION"
-          });
-
-          const text = String(sel?.text || "").trim();
-          if (!text) return sendResponse({ ok: false, error: "No text selected" });
-
-          const { ctB64Url, ivB64Url, rawDek } = await aesEncrypt(text);
-
-          const devicesRes = await apiJson(s.serverBase, "/api/devices/list", {
-            token: s.token
-          });
-
-          const wrappedKeys = {};
-
-          for (const d of devicesRes.devices || []) {
-            if (!d.pub_jwk) continue;
-            if (String(d.status).toLowerCase() !== "active") continue;
-
-            const pub = await crypto.subtle.importKey(
-              "jwk",
-              d.pub_jwk,
-              { name: "RSA-OAEP", hash: "SHA-256" },
-              true,
-              ["encrypt"]
-            );
-
-            wrappedKeys[d.device_id] = await rsaWrapDek(pub, rawDek);
-          }
-
-          if (!Object.keys(wrappedKeys).length) {
-            return sendResponse({ ok: false, error: "No trusted devices available" });
-          }
-
-          /* 🔥 ENCRYPT ATTACHMENTS */
-          const encryptedAttachments = [];
-
-          for (const file of msg.attachments || []) {
-            const iv = crypto.getRandomValues(new Uint8Array(12));
-
-            const key = await crypto.subtle.importKey("raw", rawDek, "AES-GCM", false, ["encrypt"]);
-
-            const ct = await crypto.subtle.encrypt(
-              { name: "AES-GCM", iv },
-              key,
-              new Uint8Array(file.bytes)
-            );
-
-            encryptedAttachments.push({
-              name: file.name,
-              mimeType: file.mimeType,
-              size: file.size,
-              iv: b64(iv),
-              ciphertext: b64(ct)
-            });
-          }
-
-          const msgOut = await apiJson(s.serverBase, "/api/messages", {
-            method: "POST",
-            token: s.token,
-            body: {
-              iv: ivB64Url,
-              ciphertext: ctB64Url,
-              wrappedKeys,
-              attachments: encryptedAttachments
-            }
-          });
-
-          await chrome.tabs.sendMessage(tab.id, {
-            type: "QM_REPLACE_SELECTION_WITH_LINK",
-            url: msgOut.url
-          });
-
-          sendResponse({ ok: true, payload: msgOut });
-
-        } catch (e) {
-          sendResponse({ ok: false, error: e.message });
-        }
-
-        return;
-      }
-
-      if (msg.type === "QM_RESTORE_KEY") {
-        try {
-          const s = await getSession();
-      
-          console.log("🔑 Restoring key...");
-      
-          await chrome.storage.local.set({
-            [`qm_rsa_${s.user.userId}`]: msg.payload
-          });
-      
-          console.log("✅ Key restored");
-      
-          sendResponse({ ok: true });
-      
-        } catch (e) {
-          console.error("❌ Restore failed:", e);
-      
-          sendResponse({
-            ok: false,
-            error: e.message
-          });
-        }
-      
-        return;
-      }
-
-      
-      if (msg.type === "QM_REWRAP_MESSAGE") {
-        try {
-          const { messageId, payload } = msg;
-      
-          /* =========================
-             🔥 FIX 1: Normalize payload
-          ========================= */
-          if (!payload?.wrappedKeys && payload?.wrappedDek) {
-            console.warn("⚠️ Legacy message detected:", messageId);
-      
-            payload.wrappedKeys = {
-              legacy: payload.wrappedDek
-            };
-          }
-      
-          /* =========================
-             🔥 FIX 2: HARD GUARD (NO CRASH)
-          ========================= */
-          if (!payload?.wrappedKeys || Object.keys(payload.wrappedKeys).length === 0) {
-            console.warn("⚠️ Skipping message (no wrappedKeys):", messageId);
-      
-            return sendResponse({
-              ok: true,
-              skipped: true,
-              reason: "NO_WRAPPED_KEYS"
-            });
-          }
-      
-          const session = await getSession();
-      
-          if (!session?.user?.userId) {
-            return sendResponse({ ok: false, error: "No session" });
-          }
-      
-          const deviceId = await getDeviceId();
-      
-          /* =========================
-             🔥 FIX 3: Already wrapped?
-          ========================= */
-          if (payload.wrappedKeys[deviceId]) {
-            console.log("⏭️ Already wrapped:", messageId);
-            return sendResponse({ ok: true });
-          }
-      
-          /* =========================
-             🔐 STEP 1: FIND VALID KEY
-          ========================= */
-          const availableWrappedKeys = Object.entries(payload.wrappedKeys)
-            .filter(([id]) => id !== deviceId)
-            .map(([, wk]) => wk);
-      
-          if (!availableWrappedKeys.length) {
-            console.warn("⚠️ No usable wrapped keys:", messageId);
-            return sendResponse({ ok: true, skipped: true });
-          }
-      
-          let dek;
-
-          /* =========================
-             🔐 ZERO TRUST VAULT FLOW
-          ========================= */
-          if (msg.vault?.enc_wk_b64 && msg.vault?.iv_b64) {
-            console.log("🔐 Using vault sealed key");
-          
-            try {
-              const encWrappedKey = Uint8Array.from(
-                atob(msg.vault.enc_wk_b64),
-                c => c.charCodeAt(0)
-              );
-          
-              const iv = Uint8Array.from(
-                atob(msg.vault.iv_b64),
-                c => c.charCodeAt(0)
-              );
-          
-              const kek = await getKek();
-          
-              const wrappedKey = await crypto.subtle.decrypt(
-                { name: "AES-GCM", iv },
-                kek,
-                encWrappedKey
-              );
-          
-              dek = new Uint8Array(wrappedKey);
-          
-              console.log("✅ DEK recovered from vault");
-          
-            } catch (e) {
-              console.error("❌ Vault decrypt failed:", e);
-              return sendResponse({ ok: false, error: "Vault decryption failed" });
-            }
-          }
-          
-          /* =========================
-             FALLBACK (OLD DEVICES)
-          ========================= */
-          if (!dek) {
-            console.warn("⚠️ Falling back to existing wrappedKeys");
-          
-            for (const wk of availableWrappedKeys) {
-              try {
-                dek = await rsaUnwrapDek(wk);
-                break;
-              } catch (e) {
-                continue;
-              }
-            }
-          
-            if (!dek) {
-              return sendResponse({ ok: false, error: "Cannot unwrap DEK" });
-            }
-          }
-      
-          /* =========================
-             🔐 STEP 2: WRAP FOR DEVICE
-          ========================= */
-          const devices = await apiJson(
-            session.serverBase,
-            "/api/devices/list",
-            { token: session.token }
-          );
-          
-          const device = devices.devices.find(d => d.device_id === deviceId);
-          
-          if (!device || !device.pub_jwk) {
-            return sendResponse({ ok: false, error: "Device public key not found" });
-          }
-          
-          const publicKey = await crypto.subtle.importKey(
-            "jwk",
-            device.pub_jwk,
-            { name: "RSA-OAEP", hash: "SHA-256" },
-            true,
-            ["encrypt"]
-          );
-      
-          const newWrappedKey = await rsaWrapDek(publicKey, dek);
-      
-          /* =========================
-             🔐 STEP 3: SEND TO SERVER
-          ========================= */
-          const res = await fetch(
-            `${session.serverBase}/api/messages/${messageId}/add-device-key`,
-            {
-              method: "POST",
-              headers: {
-                Authorization: `Bearer ${session.token}`,
-                "Content-Type": "application/json",
-                "x-qm-device-id": deviceId
-              },
-              body: JSON.stringify({
-                wrappedKey: newWrappedKey
-              })
-            }
-          );
-      
-          if (!res.ok) {
-            const errText = await res.text();
-            console.error("❌ Server error:", errText);
-            return sendResponse({ ok: false, error: errText });
-          }
-      
-          console.log("✅ Rewrap success:", messageId);
-      
-          return sendResponse({ ok: true });
-      
-        } catch (e) {
-          console.error("❌ REWRAP ERROR:", e);
-      
-          return sendResponse({
-            ok: false,
-            error: e.message
-          });
-        }
-      }
-      
-      /* =========================
-         DECRYPT (FIXED)
-      ========================= */
-      if (msg.type === "QM_LOGIN_AND_DECRYPT_REQUEST" || msg.type === "QM_LOGIN_AND_DECRYPT") {
-        try {
-          const s = await getSession();
-
-          const payload = await apiJson(
-            s.serverBase,
-            `/api/messages/${msg.msgId}`,
-            { token: s.token }
-          );
-
-          const wrappedDek = payload.wrappedDek;
-          const kp = await getOrCreateRsaKeypair(s.user.userId);
-
-          const rawDek = await crypto.subtle.decrypt(
-            { name: "RSA-OAEP" },
-            kp.privateKey,
-            unb64(wrappedDek)
-          );
-
-          const dek = new Uint8Array(rawDek);
-
-          const plaintext = await aesDecrypt(
-            payload.iv,
-            payload.ciphertext,
-            payload.aad,
-            dek
-          );
-
-          /* 🔥 DECRYPT ATTACHMENTS */
-          const decryptedAttachments = [];
-
-          for (const a of payload.attachments || []) {
-            const iv = unb64(a.iv);
-            const ct = unb64(a.ciphertext);
-
-            const key = await crypto.subtle.importKey("raw", dek, "AES-GCM", false, ["decrypt"]);
-
-            const pt = await crypto.subtle.decrypt(
-              { name: "AES-GCM", iv },
-              key,
-              ct
-            );
-
-            decryptedAttachments.push({
-              name: a.name,
-              mimeType: a.mimeType,
-              size: a.size,
-              bytes: Array.from(new Uint8Array(pt))
-            });
-          }
-
-          sendResponse({
-            ok: true,
-            plaintext,
-            attachments: decryptedAttachments
-          });
-
-        } catch (e) {
-          sendResponse({ ok: false, error: e.message });
-        }
-
-        return;
-      }
-
-      sendResponse({ ok: false });
-
-    } catch (e) {
-      sendResponse({ ok: false, error: e.message });
+  const aad="quantummail:v3";
+  const {ctB64,ivB64,rawDek}=await aesEncrypt(text,aad);
+  const directoryIds=[...new Set([...recipients,String(s.user.userId)])];
+  const dir=await recipientDirectory(s,directoryIds);
+  const byUser=new Map((dir.users||[]).map(u=>[String(u.userId),u.devices||[]]));
+  for(const uid of directoryIds){
+    if(!(byUser.get(uid)||[]).length){
+      const label=uid===String(s.user.userId)?"Your account":`Recipient ${uid}`;
+      throw new Error(`${label} has no active trusted encryption device`);
     }
-  })();
+  }
 
+  const wrappedKeys={};
+  for(const uid of directoryIds){
+    for(const d of byUser.get(uid)||[]){
+      const jwk=d.enc_pub_jwk;
+      if(!jwk) continue;
+      const pub=await crypto.subtle.importKey("jwk",jwk,{name:"RSA-OAEP",hash:"SHA-256"},true,["encrypt"]);
+      wrappedKeys[d.device_id]=await rsaWrapDek(pub,rawDek);
+    }
+  }
+
+  const encryptedAttachments=[];
+  let total=0;
+  for(const file of msg.attachments||[]){
+    total+=Number(file.size||0);
+    if(total>8*1024*1024) throw new Error("Attachments exceed the 8MB encrypted beta limit");
+    const iv=crypto.getRandomValues(new Uint8Array(12));
+    const key=await crypto.subtle.importKey("raw",rawDek,"AES-GCM",false,["encrypt"]);
+    const ct=await crypto.subtle.encrypt({name:"AES-GCM",iv,additionalData:new TextEncoder().encode(aad)},key,new Uint8Array(file.bytes));
+    encryptedAttachments.push({name:String(file.name||"attachment"),mimeType:String(file.mimeType||"application/octet-stream"),size:Number(file.size||0),iv:b64(iv),ciphertext:b64(ct)});
+  }
+
+  const out=await apiJson(s.serverBase,"/api/messages",{method:"POST",token:s.token,body:{
+    protocolVersion:3,cryptoSuite:"AES-256-GCM+RSA-OAEP-SHA256",aad,iv:ivB64,ciphertext:ctB64,
+    recipientUserIds:recipients,wrappedKeys,attachments:encryptedAttachments
+  }});
+  await chrome.tabs.sendMessage(tab.id,{type:"QM_REPLACE_SELECTION_WITH_LINK",url:out.url});
+  return {...out,wrappedCount:Object.keys(wrappedKeys).length};
+}
+
+async function decryptMessage(msg){
+  const s=await getSession();
+  if(!s?.token||!s?.serverBase||!s?.user) throw new Error("Sign in to the QuantumMail extension first");
+  if(msg.expectedOrigin&&normalizeBase(msg.expectedOrigin)!==normalizeBase(s.serverBase)) throw new Error("This secure link belongs to a different QuantumMail server");
+  const payload=await apiJson(s.serverBase,`/api/messages/${encodeURIComponent(msg.msgId)}`,{token:s.token});
+  const kp=await getOrCreateRsaKeypair();
+  const rawDek=await crypto.subtle.decrypt({name:"RSA-OAEP"},kp.privateKey,unb64(payload.wrappedDek));
+  const dek=new Uint8Array(rawDek);
+  const isLegacyV2=Number(payload.protocolVersion||3)===2;
+  const plaintext=await aesDecrypt(payload.iv,payload.ciphertext,payload.aad,dek,!isLegacyV2);
+  const attachments=[];
+  for(const a of payload.attachments||[]){
+    const key=await crypto.subtle.importKey("raw",dek,"AES-GCM",false,["decrypt"]);
+    const algorithm=isLegacyV2
+      ? {name:"AES-GCM",iv:unb64(a.iv)}
+      : {name:"AES-GCM",iv:unb64(a.iv),additionalData:new TextEncoder().encode(String(payload.aad||"quantummail:v3"))};
+    const pt=await crypto.subtle.decrypt(algorithm,key,unb64(a.ciphertext));
+    attachments.push({name:a.name,mimeType:a.mimeType,size:a.size,bytes:Array.from(new Uint8Array(pt))});
+  }
+  return {plaintext,attachments};
+}
+
+chrome.runtime.onMessage.addListener((msg,_sender,sendResponse)=>{
+  (async()=>{
+    try{
+      if(msg.type==="QM_LOGIN") return sendResponse({ok:true,...await loginAndStoreSession(msg)});
+      if(msg.type==="QM_RECIPIENTS"){
+        const s=await getSession(); if(!s?.token) throw new Error("Not logged in");
+        const out=await apiJson(s.serverBase,"/org/users",{token:s.token});
+        return sendResponse({ok:true,users:(out.users||[]).filter(u=>String(u.status||"Active").toLowerCase()!=="disabled").map(u=>({userId:u.userId,username:u.username,email:u.email||"",hasKey:!!u.hasPublicKey,activeDeviceCount:Number(u.activeDeviceCount||0),isMe:!!u.isMe}))});
+      }
+      if(msg.type==="QM_GET_DEVICE_ID") return sendResponse({ok:true,deviceId:await getDeviceId()});
+      if(msg.type==="load_devices"){
+        const s=await getSession(); return sendResponse({ok:true,payload:await apiJson(s.serverBase,"/api/devices/list",{token:s.token})});
+      }
+      if(msg.type==="trust_this_device"){
+        const s=await getSession();
+        const target=String(msg.payload?.device_id||"");
+        if(!target) throw new Error("device_id required");
+        const challenge=await apiJson(s.serverBase,"/api/devices/trust-challenge",{method:"POST",token:s.token,body:{device_id:target}});
+        if(challenge.alreadyActive) return sendResponse({ok:true,payload:challenge});
+        const signature_b64=await signDeviceText(challenge.signing_text);
+        const payload=await apiJson(s.serverBase,"/api/devices/trust",{method:"POST",token:s.token,body:{device_id:target,challenge_id:challenge.challenge_id,signature_b64}});
+        return sendResponse({ok:true,payload});
+      }
+      if(msg.type==="revoke_device"){
+        const s=await getSession(); return sendResponse({ok:true,payload:await apiJson(s.serverBase,"/api/devices/revoke",{method:"POST",token:s.token,body:{device_id:msg.payload?.device_id}})});
+      }
+      if(msg.type==="QM_ENCRYPT_SELECTION") return sendResponse({ok:true,...await encryptSelection(msg)});
+      if(msg.type==="QM_DECRYPT") return sendResponse({ok:true,...await decryptMessage(msg)});
+
+      const s=await getSession();
+      if(msg.type==="QM_RECOVERY_SETUP") return sendResponse({ok:true,payload:await setupRecoveryVault(s.serverBase)});
+      if(msg.type==="QM_START_RECOVERY") return sendResponse({ok:true,payload:await startRecoveryRequest(s.serverBase,msg.tokenString||msg.payload?.tokenString)});
+      if(msg.type==="QM_LOAD_RECOVERY_PENDING") return sendResponse({ok:true,payload:await getPendingRecovery(s.serverBase)});
+      if(msg.type==="QM_APPROVE_RECOVERY") return sendResponse({ok:true,payload:await approveRecoveryRequest(s.serverBase,msg.requestId||msg.payload?.requestId,msg.nonceB64||msg.payload?.nonceB64)});
+      if(msg.type==="QM_FINISH_RECOVERY") return sendResponse({ok:true,payload:await finishRecoveryFetch(s.serverBase,msg.requestId||msg.payload?.requestId,msg.tokenId||msg.payload?.tokenId,msg.tokenSecret||msg.payload?.tokenSecret,msg.tokenPrefix||msg.payload?.tokenPrefix)});
+
+      return sendResponse({ok:false,error:"Unknown extension message"});
+    }catch(e){console.error("QuantumMail background error:",e);return sendResponse({ok:false,error:e?.message||String(e)});}
+  })();
   return true;
 });

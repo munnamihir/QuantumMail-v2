@@ -1,8 +1,8 @@
 // extension/popup.js
 import { normalizeBase, getSession, clearSession } from "./qm.js";
+import { SERVER_BASE } from "./config.js";
 
 const $ = (id) => document.getElementById(id);
-const DEFAULT_SERVER_BASE = "https://quantummail-v2.onrender.com";
 
 /** ===== Attachment state ===== */
 let selectedFiles = []; // Array<File>
@@ -162,6 +162,10 @@ function showSuggest(matches) {
       const u = orgUsers.find((x) => String(x.userId) === String(id));
       if (!u) return;
 
+      if (!u.hasKey) {
+        err(`${u.username} has no active trusted QuantumMail device yet.`);
+        return;
+      }
       if (!selectedRecipients.some((r) => String(r.userId) === String(u.userId))) {
         selectedRecipients.push({ userId: u.userId, username: u.username });
         renderRecipientChips();
@@ -309,7 +313,7 @@ async function login() {
   ok(""); err("");
   setWho("Signing in…", null);
 
-  const serverBase = DEFAULT_SERVER_BASE;
+  const serverBase = SERVER_BASE;
   const orgId = $("orgId")?.value.trim() || "";
   const username = $("username")?.value.trim() || "";
   const password = $("password")?.value || "";
@@ -325,7 +329,11 @@ async function login() {
     return;
   }
 
-  ok("Logged in ✅ Public key registered.");
+  if (resp.requiresApproval) {
+    ok("Signed in. This device is pending approval from one of your already-trusted devices.");
+  } else {
+    ok("Logged in ✅ Device ready.");
+  }
   await refreshSessionUI();
   renderRecipientChips();
 }
@@ -367,6 +375,15 @@ async function encryptSelected() {
     }
 
     const recipientUserIds = selectedRecipients.map((r) => r.userId);
+    if (!recipientUserIds.length) {
+      err("Select at least one recipient before encrypting.");
+      return;
+    }
+    const totalBytes = selectedFiles.reduce((sum, f) => sum + Number(f?.size || 0), 0);
+    if (totalBytes > 8 * 1024 * 1024) {
+      err("Attachments exceed the 8MB encrypted beta limit.");
+      return;
+    }
     const resp = await sendBg("QM_ENCRYPT_SELECTION", { attachments, recipientUserIds });
 
     if (!resp?.ok) {
@@ -375,7 +392,7 @@ async function encryptSelected() {
     }
 
     const attNote = attachments.length ? `\nAttachments: ${attachments.length}` : "";
-    const rcptNote = recipientUserIds.length ? `\nRecipients: ${recipientUserIds.length}` : `\nRecipients: all org users`;
+    const rcptNote = `\nRecipients: ${recipientUserIds.length}`;
     const extra =
       (typeof resp.skippedNoKey === "number" && resp.skippedNoKey > 0)
         ? `\nSkipped ${resp.skippedNoKey} (no key yet).`
@@ -425,7 +442,7 @@ $("rcptInput")?.addEventListener("input", async () => {
   const selectedSet = new Set(selectedRecipients.map((r) => String(r.userId)));
   const matches = orgUsers
     .filter((u) => !selectedSet.has(String(u.userId)))
-    .filter((u) => String(u.username || "").toLowerCase().includes(q));
+    .filter((u) => `${u.username || ""} ${u.email || ""}`.toLowerCase().includes(q));
 
   showSuggest(matches);
 });

@@ -5,3 +5,7 @@ node_modules/
 server/data/messages.json
 server/server_backup.js
 server/persist.js
+
+portal/.qm/
+*.secret
+*.credentials

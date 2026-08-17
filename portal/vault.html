@@ -146,22 +146,19 @@
   
     <!-- COUNTER -->
     <div class="counter">
-      Approvals: <b id="approvalCount">0</b> / 2
+      Approvals: <b id="approvalCount">0</b> / <b id="approvalThreshold">2</b>
     </div>
   
-    <!-- ACTION BUTTONS -->
+    <div style="margin-bottom:12px">
+      <label style="display:block;margin-bottom:6px;color:#9aa6d6">Recovery token</label>
+      <textarea id="recoveryTokenInput" style="width:100%;min-height:72px;background:#0b0f1a;color:#e9eefc;border:1px solid rgba(255,255,255,.1);border-radius:10px;padding:10px" placeholder="qm-rrt-3|..."></textarea>
+      <div style="font-size:12px;color:#9aa6d6;margin-top:6px">Create this once on a trusted device and store it offline. Starting recovery requires the token plus approvals from trusted devices.</div>
+    </div>
     <div class="actions">
-      <button id="startRecoveryBtn" class="primary">
-        🚀 Start Recovery
-      </button>
-  
-      <button id="checkRecoveryBtn" class="secondary">
-        🔄 Check Status
-      </button>
-  
-      <button id="finishRecoveryBtn" class="success">
-        ✅ Complete Recovery
-      </button>
+      <button id="setupRecoveryBtn" class="success">🧰 Create / Rotate Recovery Token</button>
+      <button id="startRecoveryBtn" class="primary">🚀 Start Recovery</button>
+      <button id="checkRecoveryBtn" class="secondary">🔄 Refresh Requests</button>
+      <button id="finishRecoveryBtn" class="success">✅ Complete Recovery</button>
     </div>
   </div>
 

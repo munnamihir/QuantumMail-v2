@@ -1,200 +1,33 @@
-// /portal/decrypt.js
-const $ = (id) => document.getElementById(id);
-
-function getMsgIdFromPath() {
-  const parts = location.pathname.split("/").filter(Boolean);
-  if (parts[0] === "m" && parts[1]) return parts[1];
-  return "";
-}
-
-function ok(msg) { $("ok").textContent = msg || ""; }
-function err(msg) { $("err").textContent = msg || ""; }
-
-function setBusy(busy) {
-  const btn = $("btnDecrypt");
-  if (!btn) return;
-  btn.disabled = !!busy;
-  btn.textContent = busy ? "Decrypting…" : "Login & Decrypt";
-}
-
-function bytesToBlobUrl(bytesArr, mimeType) {
-  const bytes = new Uint8Array(bytesArr || []);
-  const blob = new Blob([bytes], { type: mimeType || "application/octet-stream" });
-  return URL.createObjectURL(blob);
-}
-
-function renderAttachments(list) {
-  const wrap = $("attachments");
-  const host = $("attList");
-
-  if (!wrap || !host) return;
-
-  host.innerHTML = "";
-
-  if (!Array.isArray(list) || list.length === 0) {
-    wrap.style.display = "none";
-    return;
-  }
-
-  wrap.style.display = "";
-
-  for (const a of list) {
-    const url = bytesToBlobUrl(a.bytes, a.mimeType);
-
-    const row = document.createElement("div");
-    row.className = "attItem";
-    row.style.marginBottom = "16px";
-
-    /* =========================
-       FILE TITLE
-    ========================= */
-    const title = document.createElement("div");
-    title.style.fontWeight = "bold";
-    title.style.marginBottom = "6px";
-    title.textContent = `${a.name} (${Math.round(a.size / 1024)} KB)`;
-
-    row.appendChild(title);
-
-    /* =========================
-       PDF VIEWER
-    ========================= */
-    if (a.mimeType === "application/pdf") {
-      const iframe = document.createElement("iframe");
-      iframe.src = url;
-      iframe.style.width = "100%";
-      iframe.style.height = "420px";
-      iframe.style.border = "1px solid rgba(255,255,255,.1)";
-      iframe.style.borderRadius = "10px";
-
-      row.appendChild(iframe);
-    }
-
-    /* =========================
-       IMAGE PREVIEW
-    ========================= */
-    else if (a.mimeType.startsWith("image/")) {
-      const img = document.createElement("img");
-      img.src = url;
-      img.style.maxWidth = "100%";
-      img.style.borderRadius = "10px";
-      img.style.marginTop = "6px";
-
-      row.appendChild(img);
-    }
-
-    /* =========================
-       DEFAULT FILE
-    ========================= */
-    else {
-      const note = document.createElement("div");
-      note.style.opacity = "0.7";
-      note.style.fontSize = "12px";
-      note.textContent = "Preview not available";
-
-      row.appendChild(note);
-    }
-
-    /* =========================
-       DOWNLOAD BUTTON
-    ========================= */
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = a.name || "attachment";
-    link.textContent = "⬇ Download";
-    link.style.display = "inline-block";
-    link.style.marginTop = "8px";
-    link.style.color = "#6ea8fe";
-    link.style.fontWeight = "bold";
-
-    row.appendChild(link);
-
-    host.appendChild(row);
+const $=(id)=>document.getElementById(id);
+function getMsgIdFromPath(){const p=location.pathname.split("/").filter(Boolean);return p[0]==="m"&&p[1]?p[1]:"";}
+function ok(m){$("ok").textContent=m||"";} function err(m){$("err").textContent=m||"";}
+function setBusy(v){const b=$("btnDecrypt");b.disabled=!!v;b.textContent=v?"Opening…":"Open Secure Message";}
+function bytesToBlobUrl(bytes,mime){return URL.createObjectURL(new Blob([new Uint8Array(bytes||[])],{type:mime||"application/octet-stream"}));}
+function renderAttachments(list){
+  const wrap=$("attachments"),host=$("attList");host.innerHTML="";
+  if(!Array.isArray(list)||!list.length){wrap.style.display="none";return;} wrap.style.display="";
+  for(const a of list){
+    const url=bytesToBlobUrl(a.bytes,a.mimeType),row=document.createElement("div");row.className="attItem";
+    const title=document.createElement("div");title.style.fontWeight="bold";title.textContent=`${a.name} (${Math.round(Number(a.size||0)/1024)} KB)`;row.appendChild(title);
+    if(a.mimeType==="application/pdf"){const f=document.createElement("iframe");f.src=url;f.style.width="100%";f.style.height="420px";f.style.border="1px solid rgba(255,255,255,.1)";f.style.borderRadius="10px";row.appendChild(f);}
+    else if(String(a.mimeType||"").startsWith("image/")){const i=document.createElement("img");i.src=url;i.style.maxWidth="100%";i.style.borderRadius="10px";i.style.marginTop="6px";row.appendChild(i);}
+    const link=document.createElement("a");link.href=url;link.download=a.name||"attachment";link.textContent="⬇ Download";link.style.display="inline-block";link.style.marginTop="8px";row.appendChild(link);host.appendChild(row);
   }
 }
-
-const msgId = getMsgIdFromPath();
-$("msgId").textContent = msgId || "-";
-
-// timers (avoid false "not detected")
-function clearTimers() {
-  if (window.__qmSlowTimer) {
-    clearTimeout(window.__qmSlowTimer);
-    window.__qmSlowTimer = null;
-  }
-  if (window.__qmHardTimer) {
-    clearTimeout(window.__qmHardTimer);
-    window.__qmHardTimer = null;
-  }
+const msgId=getMsgIdFromPath();$("msgId").textContent=msgId||"-";
+let hardTimer=null;
+function requestDecrypt(){
+  ok("");err("");$("out").value="";renderAttachments([]);
+  if(!msgId){err("No message id in URL.");return;}
+  setBusy(true);ok("Contacting the QuantumMail extension…");
+  if(hardTimer) clearTimeout(hardTimer);
+  hardTimer=setTimeout(()=>{setBusy(false);err("No response from the QuantumMail extension. Install/enable it, sign in from the extension, refresh this page, and try again.");},15000);
+  window.postMessage({source:"quantummail-portal",type:"QM_DECRYPT_REQUEST",msgId},window.location.origin);
 }
-
-function requestDecrypt() {
-  ok(""); err("");
-  $("out").value = "";
-  renderAttachments([]);
-  clearTimers();
-
-  if (!msgId) { err("No message id in URL."); return; }
-
-  const orgId = String($("orgId").value || "").trim();
-  const username = String($("username").value || "").trim();
-  const password = String($("password").value || "");
-
-  if (!orgId || !username || !password) {
-    err("Please enter orgId, username, and password.");
-    return;
-  }
-
-  setBusy(true);
-  ok("Contacting extension…");
-
-  // ✅ after 1.2s: show slow message (NOT "not detected")
-  window.__qmSlowTimer = setTimeout(() => {
-    ok("Still working… (login + decrypt can take a few seconds)");
-  }, 1200);
-
-  // ✅ after 25s: now we can reasonably say not detected / no response
-  window.__qmHardTimer = setTimeout(() => {
-    setBusy(false);
-    err(
-      "No response from QuantumMail extension.\n" +
-      "1) Install/enable the extension\n" +
-      "2) Refresh this page\n" +
-      "3) Try again"
-    );
-  }, 25000);
-
-  window.postMessage(
-    {
-      source: "quantummail-portal",
-      type: "QM_LOGIN_AND_DECRYPT_REQUEST",
-      msgId,
-      serverBase: window.location.origin,
-      orgId,
-      username,
-      password
-    },
-    window.location.origin
-  );
-}
-
-window.addEventListener("message", (event) => {
-  const data = event.data || {};
-  if (data?.source !== "quantummail-extension") return;
-  if (data?.type !== "QM_DECRYPT_RESULT") return;
-
-  // ✅ any response means extension is detected — stop timers
-  clearTimers();
-  setBusy(false);
-
-  if (data.ok) {
-    ok(data.message || "Decrypted ✅ (access audited)");
-    $("out").value = data.plaintext || "";
-    renderAttachments(data.attachments || []);
-  } else {
-    err(data.error || "Decrypt failed");
-    renderAttachments([]);
-  }
+window.addEventListener("message",event=>{
+  if(event.source!==window||event.origin!==window.location.origin)return;
+  const d=event.data||{}; if(d.source!=="quantummail-extension"||d.type!=="QM_DECRYPT_RESULT")return;
+  if(hardTimer){clearTimeout(hardTimer);hardTimer=null;} setBusy(false);
+  if(d.ok){ok("Decrypted locally ✅ Access was authorized for this device.");$("out").value=d.plaintext||"";renderAttachments(d.attachments||[]);}else{err(d.error||"Decrypt failed");}
 });
-
-$("btnDecrypt").addEventListener("click", requestDecrypt);
-$("password")?.addEventListener("keydown", (e) => { if (e.key === "Enter") requestDecrypt(); });
+$("btnDecrypt").addEventListener("click",requestDecrypt);

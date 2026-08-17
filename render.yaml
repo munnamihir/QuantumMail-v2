@@ -1,0 +1,37 @@
+services:
+  - type: web
+    name: quantummail-v3
+    runtime: node
+    plan: starter
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: QM_TOKEN_SECRET
+        generateValue: true
+      - key: QM_PLATFORM_ORG_ID
+        value: platform
+      - key: QM_BOOTSTRAP_SECRET
+        generateValue: true
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: QM_ALLOWED_WEB_ORIGINS
+        sync: false
+      - key: QM_EXTENSION_ID
+        sync: false
+      - key: QM_EMAIL_PROVIDER
+        value: brevo
+      - key: QM_BREVO_API_KEY
+        sync: false
+      - key: QM_FROM_EMAIL
+        sync: false
+      - key: QM_FROM_NAME
+        value: QuantumMail
+      - key: QM_RECOVERY_THRESHOLD
+        value: "2"
+      - key: QM_AUDIT_IP_SALT
+        generateValue: true

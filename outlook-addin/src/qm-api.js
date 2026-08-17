@@ -4,72 +4,57 @@ export function normalizeBase(url) {
   return s.replace(/\/+$/, "");
 }
 
-function shortenText(s, n = 280) {
-  const str = String(s || "");
-  return str.length <= n ? str : str.slice(0, n) + "…";
-}
-
-async function readResponseSmart(res) {
-  const ct = String(res.headers.get("content-type") || "").toLowerCase();
+async function readResponse(res) {
   const raw = await res.text().catch(() => "");
-  if (ct.includes("application/json")) {
-    try {
-      return { kind: "json", data: JSON.parse(raw || "{}"), raw };
-    } catch {
-      return { kind: "text", data: raw, raw };
-    }
-  }
-  return { kind: "text", data: raw, raw };
+  try { return { raw, data: JSON.parse(raw || "{}") }; }
+  catch { return { raw, data: null }; }
 }
 
-export async function apiJson(serverBase, path, { method = "GET", token = "", body = null } = {}) {
-  const base = normalizeBase(serverBase);
-  const url = `${base}${path}`;
-
+export async function apiJson(serverBase, path, { method = "GET", token = "", deviceId = "", body = null } = {}) {
+  const url = `${normalizeBase(serverBase)}${path}`;
   const headers = { Accept: "application/json" };
   if (token) headers.Authorization = `Bearer ${token}`;
-  if (body) headers["Content-Type"] = "application/json";
+  if (deviceId) headers["x-qm-device-id"] = deviceId;
+  if (body !== null) headers["Content-Type"] = "application/json";
 
   let res;
   try {
-    res = await fetch(url, { method, headers, body: body ? JSON.stringify(body) : undefined });
+    res = await fetch(url, { method, headers, body: body !== null ? JSON.stringify(body) : undefined });
   } catch (e) {
-    throw new Error(`[NET] ${method} ${path} -> ${e?.message || e}`);
+    throw new Error(`Network error calling ${path}: ${e?.message || e}`);
   }
-
-  const parsed = await readResponseSmart(res);
-
+  const parsed = await readResponse(res);
   if (!res.ok) {
-    const msg =
-      (parsed.kind === "json" && (parsed.data?.error || parsed.data?.message)) ||
-      shortenText(parsed.raw || parsed.data || "", 320) ||
-      `Request failed (${res.status})`;
-    throw new Error(`[HTTP ${res.status}] ${method} ${path} -> ${msg}`);
+    const msg = parsed.data?.error || parsed.data?.message || parsed.raw || `HTTP ${res.status}`;
+    const err = new Error(String(msg).slice(0, 500));
+    err.status = res.status; err.data = parsed.data || {};
+    throw err;
   }
-
-  if (parsed.kind === "json") return parsed.data;
-  return { ok: true, raw: parsed.data };
+  return parsed.data ?? { ok: true, raw: parsed.raw };
 }
 
-export async function login(serverBase, orgId, username, password) {
-  return apiJson(serverBase, "/auth/login", { method: "POST", body: { orgId, username, password } });
-}
+export const login = (base, orgId, username, password) =>
+  apiJson(base, "/auth/login", { method: "POST", body: { orgId, username, password } });
 
-export async function listOrgUsers(serverBase, token) {
-  return apiJson(serverBase, "/org/users", { token });
-}
+export const listOrgUsers = (base, token, deviceId) =>
+  apiJson(base, "/org/users", { token, deviceId });
 
-export async function registerKey(serverBase, token, publicKeySpkiB64) {
-  async function tryRegister(path) {
-    return apiJson(serverBase, path, { method: "POST", token, body: { publicKeySpkiB64 } });
-  }
-  try {
-    return await tryRegister("/org/register-key");
-  } catch {
-    return await tryRegister("/pubkey_register");
-  }
-}
+export const registerDevice = (base, token, deviceId, encPubJwk, signPubJwk = null, proof = null) =>
+  apiJson(base, "/api/devices/register", {
+    method: "POST", token, deviceId,
+    body: { device_id: deviceId, label: "Outlook Add-in", device_type: "outlook", enc_pub_jwk: encPubJwk, ...(signPubJwk ? { sign_pub_jwk: signPubJwk } : {}), ...(proof || {}) }
+  });
 
-export async function createMessage(serverBase, token, payload) {
-  return apiJson(serverBase, "/api/messages", { method: "POST", token, body: payload });
-}
+export const keyProofChallenge = (base, token, deviceId) =>
+  apiJson(base, "/api/devices/key-proof-challenge", {
+    method:"POST", token, deviceId, body:{device_id:deviceId}
+  });
+
+export const deviceDirectory = (base, token, deviceId, userIds) =>
+  apiJson(base, "/api/devices/directory", {
+    method: "POST", token, deviceId,
+    body: { user_ids: userIds }
+  });
+
+export const createMessage = (base, token, deviceId, payload) =>
+  apiJson(base, "/api/messages", { method: "POST", token, deviceId, body: payload });

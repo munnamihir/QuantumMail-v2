@@ -1,22 +1,25 @@
 {
-  "name": "quantummail-portal",
-  "version": "1.0.0",
+  "name": "quantummail-v3",
+  "version": "3.0.0-beta.1",
   "type": "module",
   "private": true,
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
-    "start": "node server/server.js"
+    "start": "node server/server.js",
+    "check": "node scripts/check.mjs",
+    "configure:extension": "node scripts/configure-clients.mjs",
+    "migrate:v2": "node scripts/migrate-v2-data.mjs",
+    "configure:clients": "node scripts/configure-clients.mjs"
   },
   "dependencies": {
-    "@types/bcrypt": "^6.0.0",
     "bcrypt": "^6.0.0",
-    "bcryptjs": "^2.4.3",
     "cors": "^2.8.5",
     "express": "^4.19.2",
     "jsonwebtoken": "^9.0.2",
     "nanoid": "^5.0.7",
     "node-fetch": "^3.3.2",
-    "nodemailer": "^6.x.x",
-    "openai": "^4.56.0",
     "pg": "^8.12.0"
   }
 }

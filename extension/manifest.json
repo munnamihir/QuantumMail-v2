@@ -1,61 +1,57 @@
 {
   "manifest_version": 3,
-  "name": "QuantumMail (Envelope Encryption MVP)",
-  "version": "0.7",
-  "description": "Encrypt selected email text into a secure link. Envelope encryption with per-user wrapped keys.",
-
-  "permissions": ["storage", "activeTab"],
-
+  "name": "QuantumMail",
+  "version": "3.0.0",
+  "description": "Client-side encrypted secure-message links with per-device recipient key wrapping.",
+  "permissions": [
+    "storage",
+    "activeTab"
+  ],
   "host_permissions": [
     "https://mail.google.com/*",
     "https://outlook.office.com/*",
     "https://outlook.live.com/*",
-
-    // 🔐 Your app domains (EXPLICIT + wildcard)
-    "https://*.onrender.com/*",
-    "https://quantummail-v2.onrender.com/*",
     "https://quantummail-v3.onrender.com/*"
   ],
-
   "action": {
     "default_title": "QuantumMail",
-    "default_popup": "popup.html"
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
   },
-
   "background": {
     "service_worker": "background.js",
     "type": "module"
   },
-
   "content_scripts": [
     {
       "matches": [
         "https://mail.google.com/*",
         "https://outlook.office.com/*",
-        "https://outlook.live.com/*",
-
-        // 🔥 CRITICAL: include both wildcard + explicit
-        "https://*.onrender.com/*",
-        "https://quantummail-v2.onrender.com/*",
+        "https://outlook.live.com/*"
+      ],
+      "js": [
+        "content-mail.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
         "https://quantummail-v3.onrender.com/*"
       ],
-      "js": ["content.js", "content-vault-bridge.js"],
+      "js": [
+        "content-decrypt.js",
+        "content-vault-bridge.js"
+      ],
       "run_at": "document_idle"
     }
   ],
-
-  "web_accessible_resources": [
-    {
-      "resources": ["qmVault.js", "qm.js"],
-      "matches": [
-        "https://mail.google.com/*",
-        "https://outlook.office.com/*",
-        "https://outlook.live.com/*",
-
-        "https://*.onrender.com/*",
-        "https://quantummail-v2.onrender.com/*",
-        "https://quantummail-v3.onrender.com/*"
-      ]
-    }
-  ]
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
 }
