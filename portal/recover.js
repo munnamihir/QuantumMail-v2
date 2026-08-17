@@ -55,16 +55,16 @@
   }
 
   function saveLocal() {
-    localStorage.setItem(LS_BASE, normalizeBase(apiBaseEl?.value));
-    localStorage.setItem(LS_ORG, String(orgIdEl?.value || "").trim());
-    localStorage.setItem(LS_EMAIL, String(emailEl?.value || "").trim().toLowerCase());
+    sessionStorage.setItem(LS_BASE, normalizeBase(apiBaseEl?.value));
+    sessionStorage.setItem(LS_ORG, String(orgIdEl?.value || "").trim());
+    sessionStorage.setItem(LS_EMAIL, String(emailEl?.value || "").trim().toLowerCase());
     set1("Saved.", "");
   }
 
   function loadLocal() {
-    const base = localStorage.getItem(LS_BASE) || "";
-    const orgId = localStorage.getItem(LS_ORG) || "";
-    const email = localStorage.getItem(LS_EMAIL) || "";
+    const base = sessionStorage.getItem(LS_BASE) || "";
+    const orgId = sessionStorage.getItem(LS_ORG) || "";
+    const email = sessionStorage.getItem(LS_EMAIL) || "";
 
     if (apiBaseEl && !apiBaseEl.value) apiBaseEl.value = base;
     if (orgIdEl && !orgIdEl.value) orgIdEl.value = orgId;

@@ -151,12 +151,12 @@ async function joinOrgSignup() {
   const password = String($("jnPassword").value || "");
   const email = String($("jnEmail")?.value || "").trim(); // optional
 
-  if (!orgId || !inviteCode || !username || !password) {
-    err("jnErr", "Org ID, invite code, username, and password are required.");
+  if (!orgId || !inviteCode || !username || !email || !password) {
+    err("jnErr", "Org ID, invite code, username, email, and password are required.");
     return;
   }
-  if (password.length < 8) {
-    err("jnErr", "Password must be at least 8 characters.");
+  if (password.length < 12) {
+    err("jnErr", "Password must be at least 12 characters.");
     return;
   }
 
@@ -216,18 +216,18 @@ async function login() {
     });
 
     // Persist session
-    localStorage.setItem("qm_token", out.token);
-    localStorage.setItem("qm_user", JSON.stringify(out.user || {}));
-    localStorage.setItem("qm_role", out.user?.role || "");
-    localStorage.setItem("qm_orgId", out.user?.orgId || orgId);
-    localStorage.setItem("qm_username", out.user?.username || username);
+    sessionStorage.setItem("qm_token", out.token);
+    sessionStorage.setItem("qm_user", JSON.stringify(out.user || {}));
+    sessionStorage.setItem("qm_role", out.user?.role || "");
+    sessionStorage.setItem("qm_orgId", out.user?.orgId || orgId);
+    sessionStorage.setItem("qm_username", out.user?.username || username);
 
     ok("liOk", "Logged in ✅ Redirecting…");
 
     // Redirect by role
     const role = out.user?.role || "";
     if (role === "SuperAdmin") {
-      window.location.href = "/portal/.qm/super.html";
+      window.location.href = "/portal/super-requests.html";
       return;
     }
     if (role === "Admin") {

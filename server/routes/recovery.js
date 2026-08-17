@@ -351,6 +351,8 @@ export function recoveryRoutes({
 
       // ✅ Set password (matches your system)
       user.passwordHash = await Promise.resolve(hashPassword(newPassword));
+      user.passwordChangedAt = nowIso();
+      user.sessionVersion = Number(user.sessionVersion || 1) + 1;
 
       // clear reset state
       user.reset.completedAt = nowIso();

@@ -136,7 +136,7 @@
         <div class="logo"></div>
         <div>
           <h1>QuantumMail • Decrypt</h1>
-          <div class="sub">Org-authenticated decryption (audited) + attachments download</div>
+          <div class="sub">Device-authorized local decryption (audited) + encrypted attachments</div>
         </div>
       </div>
 
@@ -148,23 +148,16 @@
 
     <div class="card">
       <div class="row">
-        <div>
-          <label for="orgId">Org Id</label>
-          <input id="orgId" placeholder="org_demo" value="org_demo" />
-        </div>
-        <div>
-          <label for="username">Username</label>
-          <input id="username" placeholder="alice" />
-        </div>
-        <div>
-          <label for="password">Password</label>
-          <input id="password" type="password" placeholder="••••••••" />
+        <div style="min-width:100%">
+          <div class="mutedSmall">
+            Plaintext is decrypted by the QuantumMail extension on your device. This page never asks for or receives your QuantumMail password.
+          </div>
         </div>
       </div>
 
       <div class="actions">
-        <button id="btnDecrypt" class="primary">Login & Decrypt</button>
-        <span class="mutedSmall">Requires the QuantumMail extension (MV3) to be installed & enabled.</span>
+        <button id="btnDecrypt" class="primary">Open Secure Message</button>
+        <span class="mutedSmall">Sign in from the QuantumMail extension first. Only an authorized trusted device can decrypt this message.</span>
       </div>
 
       <div id="ok" class="ok"></div>

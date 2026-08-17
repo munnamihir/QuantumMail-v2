@@ -4,9 +4,9 @@ const $ = (id) => document.getElementById(id);
 function ok(id, msg) { const el = $(id); if (el) el.textContent = msg || ""; }
 function err(id, msg) { const el = $(id); if (el) el.textContent = msg || ""; }
 
-function getToken() { return localStorage.getItem("qm_token") || ""; }
+function getToken() { return sessionStorage.getItem("qm_token") || ""; }
 function getUser() {
-  try { return JSON.parse(localStorage.getItem("qm_user") || "null"); }
+  try { return JSON.parse(sessionStorage.getItem("qm_user") || "null"); }
   catch { return null; }
 }
 
@@ -24,11 +24,11 @@ async function api(path, { method = "GET", body = null } = {}) {
 }
 
 function logout() {
-  localStorage.removeItem("qm_token");
-  localStorage.removeItem("qm_user");
-  localStorage.removeItem("qm_role");
-  localStorage.removeItem("qm_orgId");
-  localStorage.removeItem("qm_username");
+  sessionStorage.removeItem("qm_token");
+  sessionStorage.removeItem("qm_user");
+  sessionStorage.removeItem("qm_role");
+  sessionStorage.removeItem("qm_orgId");
+  sessionStorage.removeItem("qm_username");
   window.location.href = "/portal/index.html";
 }
 
@@ -40,7 +40,7 @@ async function initRoleUI() {
     // Keep local copy updated (useful if server returns fresher status)
     const u = getUser() || {};
     const merged = { ...u, ...(me?.user || {}) };
-    localStorage.setItem("qm_user", JSON.stringify(merged));
+    sessionStorage.setItem("qm_user", JSON.stringify(merged));
 
     // Admin buttons (only if they exist on the page)
     const btnAdminDash = $("btnAdminDash");

@@ -6,11 +6,14 @@ import { fileURLToPath } from "url";
 import { nanoid } from "nanoid";
 import cors from "cors";
 import { pool } from "./db.js"; // Neon/PG pool
-import { peekOrg, getOrg, saveOrg } from "./orgStore.js"; // JSONB org store
+import { peekOrg, getOrg, createOrg, saveOrg } from "./orgStore.js"; // JSONB org store
 import { sendMail } from "./mailer.js"; // single source of truth for email sending
 import { approvalEmail, rejectionEmail } from "./emailTemplates.js";
 import { recoveryRoutes } from "./routes/recovery.js";
-import { deviceRoutes } from "./routes/devices.js";
+import jwt from "jsonwebtoken";
+import { ensureV3Tables } from "./v3Schema.js";
+import { messagesV3Routes } from "./routes/messagesV3.js";
+import { createDeviceRoutes } from "./routes/devices.js";
 import { recoveryQuorumRoutes } from "./routes/recoveryQuorum.js";
 import { recoveryVaultRoutes } from "./routes/recoveryVault.js";
 
@@ -18,7 +21,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-app.use(express.json())
+app.set("trust proxy", 1);
 /* =========================================================
    ENV (Render / Neon)
 ========================================================= */
@@ -43,6 +46,9 @@ const ALLOWED_WEB_ORIGINS = (process.env.QM_ALLOWED_WEB_ORIGINS || "")
 
 if (IS_PROD && ALLOWED_WEB_ORIGINS.length === 0) {
   throw new Error("QM_ALLOWED_WEB_ORIGINS is required in production (comma-separated).");
+}
+if (IS_PROD && !String(process.env.PUBLIC_BASE_URL || "").trim()) {
+  throw new Error("PUBLIC_BASE_URL is required in production.");
 }
 
 const BOOTSTRAP_SECRET = process.env.QM_BOOTSTRAP_SECRET || "";
@@ -104,6 +110,9 @@ function b64ToBytes(b64) {
 }
 
 function getPublicBase(req) {
+  const configured = String(process.env.PUBLIC_BASE_URL || "").trim().replace(/\/+$/, "");
+  if (configured) return configured;
+  if (IS_PROD) throw new Error("PUBLIC_BASE_URL is required in production");
   const proto = req.headers["x-forwarded-proto"] || "http";
   const host = req.headers["x-forwarded-host"] || req.headers.host;
   return `${proto}://${host}`;
@@ -111,10 +120,10 @@ function getPublicBase(req) {
 
 function defaultPolicies() {
   return {
-    forceAttachmentEncryption: false,
-    disablePassphraseMode: false,
+    forceAttachmentEncryption: true,
+    disablePassphraseMode: true,
     enforceKeyRotationDays: 0,
-    requireReauthForDecrypt: true,
+    requireReauthForDecrypt: false,
   };
 }
 
@@ -130,6 +139,31 @@ function otpHash(code) {
   // HMAC with TOKEN_SECRET so OTP isn't reversible if DB leaked
   return crypto.createHmac("sha256", TOKEN_SECRET).update(String(code)).digest("hex");
 }
+
+
+app.disable("x-powered-by");
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+
+  if (req.path.startsWith("/outlook-addin/")) {
+    // Outlook task panes run inside a Microsoft-owned frame and load Office.js.
+    res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+    res.setHeader(
+      "Content-Security-Policy",
+      "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' https://appsforoffice.microsoft.com; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors https://outlook.office.com https://outlook.office365.com https://outlook.live.com https://*.office.com https://*.microsoft365.com"
+    );
+  } else {
+    res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+    res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+    res.setHeader(
+      "Content-Security-Policy",
+      "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' https://cdn.jsdelivr.net; frame-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    );
+  }
+  next();
+});
 
 /* =========================================================
    CORS (strict)
@@ -148,13 +182,12 @@ app.use(
       return cb(new Error(`CORS blocked origin: ${origin}`));
     },
     methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization", "X-QM-Bootstrap"],
+    allowedHeaders: ["Content-Type", "Authorization", "X-QM-Bootstrap", "X-QM-Device-Id"],
     credentials: false,
   })
 );
 
-app.options("*", cors());
-app.use(express.json({ limit: "25mb" }));
+app.use(express.json({ limit: process.env.QM_JSON_LIMIT || "16mb" }));
 
 async function hashPassword(pw) {
   return await bcrypt.hash(String(pw || ""), SALT_ROUNDS)
@@ -173,7 +206,7 @@ app.use(recoveryRoutes({
   publicBaseUrl: process.env.PUBLIC_BASE_URL || ""
 }));
 
-app.use("/api/devices", deviceRoutes);
+app.use("/api/devices", createDeviceRoutes(requireAuth));
 
 // ✅ vault routes: /api/recovery/init, /api/recovery/vault
 app.use("/api/recovery", requireAuth, recoveryVaultRoutes);
@@ -197,35 +230,28 @@ app.use((req, res, next) => {
 });
 
 /* =========================================================
-   Token (minimal JWT-like HMAC-SHA256)
+   Token (standards-based JWT / HS256)
 ========================================================= */
 function signToken(payload) {
-  const header = { alg: "HS256", typ: "JWT" };
-  const h = b64urlEncode(JSON.stringify(header));
-  const p = b64urlEncode(JSON.stringify(payload));
-  const sig = crypto.createHmac("sha256", TOKEN_SECRET).update(`${h}.${p}`).digest();
-  const s = b64urlEncode(sig);
-  return `${h}.${p}.${s}`;
+  return jwt.sign(payload, TOKEN_SECRET, {
+    algorithm: "HS256",
+    issuer: process.env.QM_TOKEN_ISSUER || "quantummail",
+    audience: process.env.QM_TOKEN_AUDIENCE || "quantummail-clients",
+    expiresIn: process.env.QM_ACCESS_TOKEN_TTL || "2h",
+    jwtid: crypto.randomUUID()
+  });
 }
 
 function verifyToken(token) {
-  const parts = String(token || "").split(".");
-  if (parts.length !== 3) return null;
-  const [h, p, s] = parts;
-
-  const sig = crypto.createHmac("sha256", TOKEN_SECRET).update(`${h}.${p}`).digest();
-  const expected = b64urlEncode(sig);
-  if (!timingSafeEq(expected, s)) return null;
-
-  let payload;
   try {
-    payload = JSON.parse(b64urlDecodeToString(p));
+    return jwt.verify(String(token || ""), TOKEN_SECRET, {
+      algorithms: ["HS256"],
+      issuer: process.env.QM_TOKEN_ISSUER || "quantummail",
+      audience: process.env.QM_TOKEN_AUDIENCE || "quantummail-clients"
+    });
   } catch {
     return null;
   }
-
-  if (payload.exp && Date.now() > payload.exp * 1000) return null;
-  return payload;
 }
 
 /* =========================================================
@@ -233,8 +259,6 @@ function verifyToken(token) {
 ========================================================= */
 export async function requireAuth(req, res, next) {
   try {
-    console.log("🔐 requireAuth HIT");
-    console.log("AUTH HEADER:", req.headers.authorization);
     const auth = String(req.headers.authorization || "");
     const m = auth.match(/^Bearer\s+(.+)$/i);
     if (!m) return res.status(401).json({ error: "Missing Bearer token" });
@@ -250,6 +274,10 @@ export async function requireAuth(req, res, next) {
 
     if (String(user.status || "Active").toLowerCase() === "disabled") {
       return res.status(403).json({ error: "User disabled" });
+    }
+    const currentSessionVersion = Number(user.sessionVersion || 1);
+    if (Number(payload.sv || 1) !== currentSessionVersion) {
+      return res.status(401).json({ error: "Session revoked. Sign in again." });
     }
 
     req.qm = { tokenPayload: payload, org, user };
@@ -282,7 +310,12 @@ function requireSuperAdmin(req, res, next) {
 app.get("/auth/me", requireAuth, async (req, res) => {
   const { user } = req.qm;
   const orgId = req.qm.tokenPayload.orgId;
-
+  const { rows } = await pool.query(
+    `select count(*)::int as n, max(coalesce(approved_at,created_at)) as last_key_at
+       from qm_devices where org_id=$1 and user_id=$2 and status='active' and revoked=false and enc_pub_jwk is not null`,
+    [orgId, user.userId]
+  );
+  const activeDeviceCount = Number(rows[0]?.n || 0);
   res.json({
     ok: true,
     user: {
@@ -291,11 +324,34 @@ app.get("/auth/me", requireAuth, async (req, res) => {
       username: user.username,
       role: user.role,
       status: user.status || "Active",
-      hasPublicKey: !!user.publicKeySpkiB64,
+      hasPublicKey: activeDeviceCount > 0,
+      activeDeviceCount,
       lastLoginAt: user.lastLoginAt || null,
-      publicKeyRegisteredAt: user.publicKeyRegisteredAt || null,
+      publicKeyRegisteredAt: rows[0]?.last_key_at || null,
     },
   });
+});
+
+app.post("/auth/change-password", requireAuth, async (req, res) => {
+  try {
+    const orgId = req.qm.tokenPayload.orgId;
+    const { org, user } = req.qm;
+    const currentPassword = String(req.body?.currentPassword || "");
+    const newPassword = String(req.body?.newPassword || "");
+    if (!currentPassword || !newPassword) return res.status(400).json({ error: "currentPassword and newPassword required" });
+    if (newPassword.length < 12) return res.status(400).json({ error: "New password must be at least 12 characters" });
+    if (!(await verifyPassword(currentPassword, user.passwordHash))) return res.status(403).json({ error: "Current password is incorrect" });
+    if (currentPassword === newPassword) return res.status(400).json({ error: "New password must be different" });
+    user.passwordHash = await hashPassword(newPassword);
+    user.passwordChangedAt = nowIso();
+    user.sessionVersion = Number(user.sessionVersion || 1) + 1;
+    await saveOrg(orgId, org);
+    await audit(req, orgId, user.userId, "password_change", {});
+    return res.json({ ok: true });
+  } catch (e) {
+    console.error("change-password failed:", e);
+    return res.status(500).json({ error: "Password change failed" });
+  }
 });
 
 /* =========================================================
@@ -308,6 +364,19 @@ function requireBootstrapSecret(req, res, next) {
   const provided = String(req.headers["x-qm-bootstrap"] || "");
   if (!provided) return res.status(401).json({ error: "Missing X-QM-Bootstrap header" });
   if (!timingSafeEq(provided, BOOTSTRAP_SECRET)) return res.status(403).json({ error: "Bootstrap denied" });
+  next();
+}
+
+// lightweight in-process rate limits; use Redis/edge rate limiting when horizontally scaled.
+const LOGIN_RATE = new Map();
+function rateLimitLogin(req, res, next) {
+  const ip = req.ip || req.socket?.remoteAddress || "unknown";
+  const key = `${ip}:${String(req.body?.orgId || "")}:${String(req.body?.username || "").toLowerCase()}`;
+  const now = Date.now(), windowMs = 10 * 60 * 1000, limit = 12;
+  const cur = LOGIN_RATE.get(key);
+  if (!cur || now > cur.resetAt) { LOGIN_RATE.set(key, { count: 1, resetAt: now + windowMs }); return next(); }
+  cur.count += 1;
+  if (cur.count > limit) return res.status(429).json({ error: "Too many login attempts. Try again later." });
   next();
 }
 
@@ -429,15 +498,24 @@ function getKekByVersion(org, version) {
    Invite helper
 ========================================================= */
 function genInviteCode() {
-  const n = crypto.randomInt(0, 1000000);
-  const s = String(n).padStart(6, "0");
-  return `${s.slice(0, 3)}-${s.slice(3)}`;
+  // ~144 bits of entropy; unlike the old six-digit code this is not realistically enumerable.
+  return `qm-inv-${crypto.randomBytes(18).toString("base64url")}`;
 }
 
 /* =========================================================
    DB bootstrap (tables)
 ========================================================= */
 async function ensureTables() {
+  await pool.query(`
+    create table if not exists qm_org_store (
+      org_id text primary key,
+      data jsonb not null,
+      updated_at timestamptz not null default now()
+    );
+  `);
+
+  await pool.query(`create index if not exists idx_qm_org_store_updated on qm_org_store(updated_at desc);`);
+
   await pool.query(`
     create table if not exists qm_org_requests (
       id text primary key,
@@ -575,6 +653,7 @@ await pool.query(`
 }
 
 await ensureTables();
+await ensureV3Tables();
 
 /* =========================================================
    AUTH: signup via invite code (Member/Admin)
@@ -598,6 +677,7 @@ app.post("/auth/signup", async (req, res) => {
   }
 
   const org = await getOrg(orgId);
+  if (!org) return res.status(403).json({ error: "Invalid organization or invite" });
   org.users = org.users || [];
   org.audit = org.audit || [];
   org.invites = org.invites || {};
@@ -643,50 +723,12 @@ app.post("/auth/signup", async (req, res) => {
 });
 
 /* =========================================================
-   ORG: Revoke Device 
-   GET /org/revoke-device
+   LEGACY DEVICE REVOKE REMOVED
 ========================================================= */
-app.post("/org/revoke-device", requireAuth, async (req, res) => {
-  try {
-    const { user, org } = req.qm;
-    const orgId = req.qm.tokenPayload.orgId;
-    const { deviceId } = req.body;
-
-    if (!deviceId) {
-      return res.status(400).json({ error: "deviceId required" });
-    }
-
-    // ✅ 1. Update JSON store
-    if (org.devices) {
-      const device = org.devices.find(
-        d => d.deviceId === deviceId && d.userId === user.userId
-      );
-
-      if (device) {
-        device.status = "revoked";
-        device.revoked = true;
-        device.revokedAt = new Date().toISOString();
-      }
-    }
-
-    // ✅ 2. Update Postgres (SOURCE OF TRUTH)
-    await pool.query(
-      `update qm_devices
-       set revoked = true,
-           last_seen_at = now()
-       where user_id = $1 and device_id = $2`,
-      [user.userId, deviceId]
-    );
-
-    await saveOrg(orgId, org);
-
-    return res.json({ ok: true });
-
-  } catch (err) {
-    console.error("revoke error:", err);
-    res.status(500).json({ error: "Internal server error" });
-  }
+app.post("/org/revoke-device", requireAuth, (_req, res) => {
+  return res.status(410).json({ error: "Legacy route removed. Use /api/devices/revoke." });
 });
+
 /* =========================================================
    ORG: get my org info (for Profile UI)
    GET /org/me
@@ -752,7 +794,11 @@ app.get("/super/companies/overview", requireAuth, requireSuperAdmin, async (req,
       const admins = users.filter(u => u.role === "Admin").length;
       const members = users.filter(u => u.role === "Member").length;
 
-      const usersWithKeys = users.filter(u => !!u.publicKeySpkiB64).length;
+      const keyRows = totalUsers ? await pool.query(
+        `select count(distinct user_id)::int as n from qm_devices where org_id=$1 and status='active' and revoked=false and enc_pub_jwk is not null`,
+        [o.orgId]
+      ) : { rows: [{ n: 0 }] };
+      const usersWithKeys = Number(keyRows.rows[0]?.n || 0);
       const keyCoveragePct = totalUsers ? Math.round((usersWithKeys / totalUsers) * 100) : 0;
 
       // last activity (best-effort): max(lastLoginAt) or latest audit item
@@ -814,8 +860,12 @@ app.get("/super/orgs/:orgId/overview", requireAuth, requireSuperAdmin, async (re
   const admins = users.filter(u => u.role === "Admin").length;
   const members = users.filter(u => u.role === "Member").length;
 
-  const usersWithKeys = users.filter(u => !!u.publicKeySpkiB64).length;
-  const usersMissingKeys = totalUsers - usersWithKeys;
+  const keyRows = totalUsers ? await pool.query(
+    `select count(distinct user_id)::int as n from qm_devices where org_id=$1 and status='active' and revoked=false and enc_pub_jwk is not null`,
+    [orgId]
+  ) : { rows: [{ n: 0 }] };
+  const usersWithKeys = Number(keyRows.rows[0]?.n || 0);
+  const usersMissingKeys = Math.max(0, totalUsers - usersWithKeys);
   const keyCoveragePct = totalUsers ? Math.round((usersWithKeys / totalUsers) * 100) : 0;
 
   // last activity: max(lastLoginAt) vs latest audit
@@ -916,68 +966,37 @@ app.get("/super/orgs/:orgId/overview", requireAuth, requireSuperAdmin, async (re
    GET /admin/alerts?minutes=60
 ========================================================= */
 app.get("/admin/alerts", requireAuth, requireAdmin, async (req, res) => {
-  const orgId = req.qm.tokenPayload.orgId;
-
-  const minutes = Math.min(Math.max(parseInt(req.query.minutes || "60", 10) || 60, 1), 7 * 24 * 60);
-
-  const org = await getOrg(orgId);
-  const since = Date.now() - minutes * 60 * 1000;
-
-  const alerts = [];
-  const items = Array.isArray(org.audit) ? org.audit : [];
-
-  for (const a of items) {
-    const at = Date.parse(a.at || "");
-    if (Number.isNaN(at) || at < since) continue;
-
-    if (a.action === "login_failed") {
-      alerts.push({
-        code: "LOGIN_FAILED",
-        severity: "high",
-        at: a.at,
-        message: `Failed login for ${a.username || "unknown"} from ${a.ip || "unknown ip"}`,
-      });
+  try {
+    const orgId=req.qm.tokenPayload.orgId;
+    const minutes=Math.min(Math.max(parseInt(req.query.minutes||"60",10)||60,1),7*24*60);
+    const since=new Date(Date.now()-minutes*60*1000);
+    const org=await getOrg(orgId);
+    const alerts=[];
+    for(const a of (Array.isArray(org.audit)?org.audit:[])){
+      const at=Date.parse(a.at||""); if(!Number.isFinite(at)||at<since.getTime()) continue;
+      if(a.action==="login_failed") alerts.push({code:"LOGIN_FAILED",severity:"high",at:a.at,message:`Failed login for ${a.username||"unknown"}`});
+      if(a.action==="admin_force_reenroll") alerts.push({code:"DEVICE_KEYS_REVOKED",severity:"medium",at:a.at,message:`Admin forced device re-enrollment for user ${a.targetUserId||"?"}`});
     }
-
-    if (a.action === "decrypt_denied") {
-      alerts.push({
-        code: "DECRYPT_DENIED",
-        severity: "critical",
-        at: a.at,
-        message: `Unauthorized decrypt attempt (msgId=${a.msgId || "?"})`,
-      });
+    const {rows}=await pool.query(`select created_at,action,resource_id,outcome,reason,actor_user_id,actor_device_id from qm_audit_events_v3 where org_id=$1 and created_at >= $2 order by created_at desc limit 500`,[orgId,since]);
+    for(const a of rows){
+      if(a.action==="message_decrypt"&&a.outcome==="denied") alerts.push({code:"DECRYPT_DENIED",severity:"critical",at:a.created_at,message:`Denied decrypt for ${a.resource_id||"message"} on device ${a.actor_device_id||"unknown"}`});
     }
-
-    if (a.action === "clear_user_pubkey") {
-      alerts.push({
-        code: "KEY_CLEARED",
-        severity: "medium",
-        at: a.at,
-        message: `Public key cleared for userId=${a.targetUserId || "?"}`,
-      });
-    }
-  }
-
-  const summary = {
-    denied: alerts.filter((x) => x.code === "DECRYPT_DENIED").length,
-    failedLogins: alerts.filter((x) => x.code === "LOGIN_FAILED").length,
-  };
-
-  res.json({ ok: true, orgId, minutes, summary, alerts: alerts.slice(0, 200) });
+    alerts.sort((a,b)=>new Date(b.at)-new Date(a.at));
+    return res.json({ok:true,orgId,minutes,summary:{denied:alerts.filter(x=>x.code==="DECRYPT_DENIED").length,failedLogins:alerts.filter(x=>x.code==="LOGIN_FAILED").length},alerts:alerts.slice(0,200)});
+  } catch(e){console.error("alerts failed:",e);return res.status(500).json({error:"Failed to load alerts"});}
 });
 
-/* =========================================================
-   ADMIN: AUDIT
-   GET /admin/audit?limit=200
-========================================================= */
 app.get("/admin/audit", requireAuth, requireAdmin, async (req, res) => {
-  const orgId = req.qm.tokenPayload.orgId;
-  const org = await getOrg(orgId);
-
-  const limit = Math.min(Math.max(parseInt(req.query.limit || "200", 10) || 200, 10), 2000);
-
-  const items = Array.isArray(org.audit) ? org.audit.slice(0, limit) : [];
-  res.json({ ok: true, orgId, items });
+  try {
+    const orgId=req.qm.tokenPayload.orgId;
+    const limit=Math.min(Math.max(parseInt(req.query.limit||"200",10)||200,10),2000);
+    const org=await getOrg(orgId);
+    const legacy=(Array.isArray(org.audit)?org.audit:[]).map(a=>({...a,source:"legacy"}));
+    const {rows}=await pool.query(`select event_id,created_at,actor_user_id,actor_device_id,action,resource_type,resource_id,outcome,reason,details from qm_audit_events_v3 where org_id=$1 order by created_at desc limit $2`,[orgId,limit]);
+    const v3=rows.map(a=>({id:a.event_id,at:a.created_at,userId:a.actor_user_id,deviceId:a.actor_device_id,action:a.action,resourceType:a.resource_type,resourceId:a.resource_id,outcome:a.outcome,reason:a.reason,...(a.details||{}),source:"v3"}));
+    const items=[...legacy,...v3].sort((a,b)=>new Date(b.at)-new Date(a.at)).slice(0,limit);
+    return res.json({ok:true,orgId,items});
+  } catch(e){console.error("audit failed:",e);return res.status(500).json({error:"Failed to load audit"});}
 });
 
 /* =========================================================
@@ -1000,8 +1019,9 @@ app.post("/admin/policies", requireAuth, requireAdmin, async (req, res) => {
   org.policies = org.policies || defaultPolicies();
 
   const b = req.body || {};
-  org.policies.forceAttachmentEncryption = !!b.forceAttachmentEncryption;
-  org.policies.disablePassphraseMode = !!b.disablePassphraseMode;
+  // V3 always encrypts attachments and has no passphrase fallback.
+  org.policies.forceAttachmentEncryption = true;
+  org.policies.disablePassphraseMode = true;
   org.policies.requireReauthForDecrypt = !!b.requireReauthForDecrypt;
   org.policies.enforceKeyRotationDays = Math.max(0, parseInt(b.enforceKeyRotationDays || "0", 10) || 0);
 
@@ -1016,224 +1036,35 @@ app.post("/admin/policies", requireAuth, requireAdmin, async (req, res) => {
    GET /admin/analytics?days=7&staleKeyDays=90
 ========================================================= */
 app.get("/admin/analytics", requireAuth, requireAdmin, async (req, res) => {
-  const orgId = req.qm.tokenPayload.orgId;
-  const org = await getOrg(orgId);
-
-  const days = Math.min(Math.max(parseInt(req.query.days || "7", 10) || 7, 1), 365);
-  const staleKeyDays = Math.min(Math.max(parseInt(req.query.staleKeyDays || "90", 10) || 90, 7), 3650);
-
-  const sinceMs = Date.now() - days * 24 * 60 * 60 * 1000;
-  const since7dMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
-
-  const auditItems = Array.isArray(org.audit) ? org.audit : [];
-  const users = Array.isArray(org.users) ? org.users : [];
-  const messages = org.messages || {};
-
-  const totalUsers = users.length;
-  const usersWithKeys = users.filter((u) => !!u.publicKeySpkiB64).length;
-  const keyCoveragePct = totalUsers ? Math.round((usersWithKeys / totalUsers) * 100) : 0;
-
-  // ---- invites hygiene
-  const invs = Object.values(org.invites || {});
-  const now = Date.now();
-  let invActive = 0, invUsed = 0, invExpired = 0;
-
-  for (const inv of invs) {
-    const exp = Date.parse(inv.expiresAt || "");
-    const isExpired = Number.isFinite(exp) && exp < now;
-    const isUsed = !!inv.usedAt;
-
-    if (isUsed) invUsed++;
-    else if (isExpired) invExpired++;
-    else invActive++;
-  }
-
-  // ---- counts from audit within window
-  let decrypts = 0, deniedDecrypts = 0, failedLogins = 0, logins = 0;
-  let encryptStore = 0;
-
-  // active seats = unique users who did anything meaningful in the window
-  const activeUsersSet = new Set();
-  const activeUsers7dSet = new Set();
-
-  // daily series
-  const dayKey = (d) => {
-    const dt = new Date(d);
-    dt.setHours(0, 0, 0, 0);
-    return dt.toISOString().slice(0, 10); // YYYY-MM-DD
-  };
-
-  const seriesMap = new Map(); // day -> bucket
-  function ensureBucket(day) {
-    if (!seriesMap.has(day)) {
-      seriesMap.set(day, {
-        day,
-        encrypted: 0,
-        decrypts: 0,
-        denied: 0,
-        failedLogins: 0,
-        attachmentsBytes: 0,
-      });
+  try {
+    const orgId=req.qm.tokenPayload.orgId,org=await getOrg(orgId);
+    const days=Math.min(Math.max(parseInt(req.query.days||"30",10)||30,1),365);
+    const staleKeyDays=Math.min(Math.max(parseInt(req.query.staleKeyDays||"90",10)||90,7),3650);
+    const since=new Date(Date.now()-days*86400000), since7=new Date(Date.now()-7*86400000);
+    const users=Array.isArray(org.users)?org.users:[];
+    const msgCount=await pool.query(`select count(*)::int n from qm_messages_v3 where org_id=$1`,[orgId]);
+    const events=await pool.query(`select created_at,actor_user_id,action,outcome,details from qm_audit_events_v3 where org_id=$1 and created_at >= $2 order by created_at`,[orgId,since]);
+    const devices=await pool.query(`select user_id,count(*) filter(where status='active' and revoked=false and enc_pub_jwk is not null)::int active_devices,max(coalesce(approved_at,created_at)) filter(where status='active' and revoked=false and enc_pub_jwk is not null) last_key_at from qm_devices where org_id=$1 group by user_id`,[orgId]);
+    const deviceMap=new Map(devices.rows.map(r=>[String(r.user_id),r]));
+    const totalUsers=users.length,usersWithKeys=users.filter(u=>Number(deviceMap.get(String(u.userId))?.active_devices||0)>0).length;
+    const invs=Object.values(org.invites||{}),now=Date.now();let invActive=0,invUsed=0,invExpired=0;
+    for(const inv of invs){const exp=Date.parse(inv.expiresAt||"");if(inv.usedAt)invUsed++;else if(Number.isFinite(exp)&&exp<now)invExpired++;else invActive++;}
+    const series=new Map(),userAgg=new Map();let decrypts=0,denied=0;const active=new Set(),active7=new Set();
+    function bucket(day){if(!series.has(day))series.set(day,{day,encrypted:0,decrypts:0,denied:0,failedLogins:0,attachmentsBytes:0});return series.get(day);}
+    function agg(uid){if(!userAgg.has(uid))userAgg.set(uid,{encrypts:0,decrypts:0,denied:0,logins:0});return userAgg.get(uid);}
+    for(const e of events.rows){const day=new Date(e.created_at).toISOString().slice(0,10),b=bucket(day),uid=e.actor_user_id?String(e.actor_user_id):null;if(uid){active.add(uid);if(new Date(e.created_at)>=since7)active7.add(uid);}
+      if(e.action==="message_store"){b.encrypted++;b.attachmentsBytes+=Number(e.details?.attachmentBytes||0);if(uid)agg(uid).encrypts++;}
+      if(e.action==="message_decrypt"&&e.outcome==="success"){decrypts++;b.decrypts++;if(uid)agg(uid).decrypts++;}
+      if(e.action==="message_decrypt"&&e.outcome==="denied"){denied++;b.denied++;if(uid)agg(uid).denied++;}
     }
-    return seriesMap.get(day);
-  }
-
-  // user aggregates
-  const userAgg = new Map(); // userId -> counts
-  function aggUser(userId, fn) {
-    if (!userId) return;
-    if (!userAgg.has(userId)) userAgg.set(userId, { encrypts: 0, decrypts: 0, denied: 0, logins: 0 });
-    fn(userAgg.get(userId));
-  }
-
-  for (const a of auditItems) {
-    const atMs = Date.parse(a.at || "");
-    if (!Number.isFinite(atMs)) continue;
-
-    // 7d active set
-    if (atMs >= since7dMs && a.userId) activeUsers7dSet.add(a.userId);
-
-    // window filter
-    if (atMs < sinceMs) continue;
-
-    if (a.userId) activeUsersSet.add(a.userId);
-
-    const d = dayKey(atMs);
-    const b = ensureBucket(d);
-
-    if (a.action === "encrypt_store") {
-      encryptStore++;
-      b.encrypted++;
-      b.attachmentsBytes += Number(a.attachmentsTotalBytes || 0);
-      aggUser(a.userId, (u) => u.encrypts++);
-    }
-
-    if (a.action === "decrypt_payload") {
-      decrypts++;
-      b.decrypts++;
-      aggUser(a.userId, (u) => u.decrypts++);
-    }
-
-    if (a.action === "decrypt_denied") {
-      deniedDecrypts++;
-      b.denied++;
-      aggUser(a.userId, (u) => u.denied++);
-    }
-
-    if (a.action === "login_failed") {
-      failedLogins++;
-      b.failedLogins++;
-    }
-
-    if (a.action === "login") {
-      logins++;
-      aggUser(a.userId, (u) => u.logins++);
-    }
-  }
-
-  // ensure full day range (even zeros) so charts look smooth
-  const activitySeries = [];
-  for (let i = days - 1; i >= 0; i--) {
-    const dt = new Date();
-    dt.setDate(dt.getDate() - i);
-    dt.setHours(0, 0, 0, 0);
-    const dk = dt.toISOString().slice(0, 10);
-    const bucket = seriesMap.get(dk) || {
-      day: dk, encrypted: 0, decrypts: 0, denied: 0, failedLogins: 0, attachmentsBytes: 0
-    };
-    activitySeries.push(bucket);
-  }
-
-  // ---- key health
-  const missingKeys = users
-    .filter((u) => !u.publicKeySpkiB64)
-    .map((u) => ({
-      userId: u.userId,
-      username: u.username,
-      role: u.role,
-      lastLoginAt: u.lastLoginAt || null,
-    }));
-
-  const staleKeys = users
-    .filter((u) => !!u.publicKeySpkiB64 && !!u.publicKeyRegisteredAt)
-    .map((u) => {
-      const at = Date.parse(u.publicKeyRegisteredAt || "");
-      const ageDays = Number.isFinite(at) ? Math.floor((Date.now() - at) / (24 * 60 * 60 * 1000)) : null;
-      return {
-        userId: u.userId,
-        username: u.username,
-        role: u.role,
-        publicKeyRegisteredAt: u.publicKeyRegisteredAt || null,
-        keyAgeDays: ageDays,
-      };
-    })
-    .filter((x) => (x.keyAgeDays ?? 0) >= staleKeyDays)
-    .sort((a, b) => (b.keyAgeDays ?? 0) - (a.keyAgeDays ?? 0));
-
-  // ---- top users (by activity)
-  const topUsers = Array.from(userAgg.entries())
-    .map(([userId, c]) => {
-      const u = users.find((x) => x.userId === userId);
-      return {
-        userId,
-        username: u?.username || userId,
-        role: u?.role || "Member",
-        encrypts: c.encrypts,
-        decrypts: c.decrypts,
-        denied: c.denied,
-        logins: c.logins,
-      };
-    })
-    .sort((a, b) =>
-      (b.encrypts + b.decrypts + b.denied + b.logins) - (a.encrypts + a.decrypts + a.denied + a.logins)
-    )
-    .slice(0, 25);
-
-  const encryptedMessages = Object.keys(messages).length;
-  const decryptSuccessRatePct =
-    (decrypts + deniedDecrypts) > 0 ? Math.round((decrypts / (decrypts + deniedDecrypts)) * 100) : 0;
-
-  res.json({
-    ok: true,
-    orgId,
-    days,
-    staleKeyDays,
-
-    counts: {
-      encryptedMessages,
-      decrypts,
-      deniedDecrypts,
-      failedLogins,
-    },
-
-    seats: {
-      totalUsers,
-      activeUsers: activeUsersSet.size,
-      activeUsers7d: activeUsers7dSet.size,
-      keyCoveragePct,
-    },
-
-    rates: {
-      decryptSuccessRatePct,
-    },
-
-    invites: {
-      active: invActive,
-      used: invUsed,
-      expired: invExpired,
-    },
-
-    keyHealth: {
-      staleKeyDays,
-      missingKeysCount: missingKeys.length,
-      staleKeysCount: staleKeys.length,
-      missingKeys,
-      staleKeys,
-    },
-
-    topUsers,
-    activitySeries,
-  });
+    let failedLogins=0;for(const a of (org.audit||[])){const t=Date.parse(a.at||"");if(!Number.isFinite(t)||t<since.getTime())continue;const day=new Date(t).toISOString().slice(0,10),b=bucket(day);if(a.userId){active.add(String(a.userId));if(t>=since7.getTime())active7.add(String(a.userId));}
+      if(a.action==="login_failed"){failedLogins++;b.failedLogins++;}if(a.action==="login"&&a.userId)agg(String(a.userId)).logins++;}
+    const activitySeries=[];for(let i=days-1;i>=0;i--){const d=new Date();d.setUTCDate(d.getUTCDate()-i);const k=d.toISOString().slice(0,10);activitySeries.push(series.get(k)||{day:k,encrypted:0,decrypts:0,denied:0,failedLogins:0,attachmentsBytes:0});}
+    const missingKeys=users.filter(u=>Number(deviceMap.get(String(u.userId))?.active_devices||0)===0).map(u=>({userId:u.userId,username:u.username,role:u.role,lastLoginAt:u.lastLoginAt||null}));
+    const staleKeys=users.map(u=>{const at=deviceMap.get(String(u.userId))?.last_key_at;const age=at?Math.floor((Date.now()-new Date(at).getTime())/86400000):null;return{userId:u.userId,username:u.username,role:u.role,publicKeyRegisteredAt:at||null,keyAgeDays:age};}).filter(x=>x.keyAgeDays!=null&&x.keyAgeDays>=staleKeyDays).sort((a,b)=>b.keyAgeDays-a.keyAgeDays);
+    const topUsers=[...userAgg.entries()].map(([uid,c])=>{const u=users.find(x=>String(x.userId)===uid);return{userId:uid,username:u?.username||uid,role:u?.role||"Member",...c};}).sort((a,b)=>(b.encrypts+b.decrypts+b.denied+b.logins)-(a.encrypts+a.decrypts+a.denied+a.logins)).slice(0,25);
+    return res.json({ok:true,orgId,days,staleKeyDays,counts:{encryptedMessages:Number(msgCount.rows[0]?.n||0),decrypts,deniedDecrypts:denied,failedLogins},seats:{totalUsers,activeUsers:active.size,activeUsers7d:active7.size,keyCoveragePct:totalUsers?Math.round(usersWithKeys/totalUsers*100):0},rates:{decryptSuccessRatePct:(decrypts+denied)?Math.round(decrypts/(decrypts+denied)*100):0},invites:{active:invActive,used:invUsed,expired:invExpired},keyHealth:{staleKeyDays,missingKeysCount:missingKeys.length,staleKeysCount:staleKeys.length,missingKeys,staleKeys},topUsers,activitySeries});
+  }catch(e){console.error("analytics failed:",e);return res.status(500).json({error:"Failed to load analytics"});}
 });
 
 /* =========================================================
@@ -1304,6 +1135,8 @@ app.post("/bootstrap/superadmin", rateLimitBootstrap, requireBootstrapSecret, as
   org.audit = Array.isArray(org.audit) ? org.audit : [];
   org.policies = org.policies || defaultPolicies();
 
+  const existingSuperAdmin = org.users.find((u) => u.role === "SuperAdmin");
+  if (existingSuperAdmin) return res.status(409).json({ error: "Platform SuperAdmin is already initialized. Disable the bootstrap secret." });
   const exists = org.users.find((u) => String(u.username || "").toLowerCase() === username.toLowerCase());
   if (exists) return res.status(409).json({ error: "User already exists" });
 
@@ -1347,7 +1180,7 @@ app.post("/dev/seed-admin", rateLimitBootstrap, requireBootstrapSecret, async (r
     }
   }
 
-  const org = await getOrg(orgId);
+  const org = (await getOrg(orgId)) || (await createOrg(orgId));
   org.users = org.users || [];
   org.audit = org.audit || [];
   org.policies = org.policies || defaultPolicies();
@@ -1374,6 +1207,11 @@ app.post("/dev/seed-admin", rateLimitBootstrap, requireBootstrapSecret, async (r
 
   await saveOrg(orgId, org);
   res.json({ ok: true, orgId, userId: newAdmin.userId, username });
+});
+
+app.get("/healthz", async (_req, res) => {
+  try { await pool.query("select 1"); return res.json({ ok: true, service: "quantummail", version: "3" }); }
+  catch { return res.status(503).json({ ok: false }); }
 });
 
 /* =========================================================
@@ -1409,7 +1247,7 @@ app.post("/public/org-requests", async (req, res) => {
 /* =========================================================
    AUTH: login / me / change-password
 ========================================================= */
-app.post("/auth/login", async (req, res) => {
+app.post("/auth/login", rateLimitLogin, async (req, res) => {
   // show reason only in dev (or explicitly enabled)
   const SHOW_REASON = (process.env.QM_DEBUG_AUTH === "1") || !IS_PROD;
 
@@ -1451,11 +1289,15 @@ app.post("/auth/login", async (req, res) => {
       return deny(401, "Invalid creds", "unknown_user", { orgId, username });
     }
 
-    if (String(user.status || "Active") === "PendingSetup") {
+    const loginStatus = String(user.status || "Active").toLowerCase();
+    if (loginStatus === "pendingsetup") {
       return deny(403, "Account pending setup. Use setup link.", "pending_setup", {
         orgId,
         username: user.username
       });
+    }
+    if (loginStatus === "disabled") {
+      return deny(403, "Account disabled.", "account_disabled", { orgId, username: user.username });
     }
 
     let okPassword = false;
@@ -1478,8 +1320,7 @@ app.post("/auth/login", async (req, res) => {
       orgId,
       role: user.role,
       username: user.username,
-      iat: Math.floor(Date.now() / 1000),
-      exp: Math.floor(Date.now() / 1000) + 8 * 60 * 60,
+      sv: Number(user.sessionVersion || 1)
     };
 
     const token = signToken(payload);
@@ -1493,6 +1334,12 @@ app.post("/auth/login", async (req, res) => {
       return deny(503, "Could not persist login state. Try again.", "save_org_failed", { orgId });
     }
 
+    const keyStatus = await pool.query(
+      `select count(*)::int n, max(coalesce(approved_at,created_at)) last_key_at
+         from qm_devices where org_id=$1 and user_id=$2 and status='active' and revoked=false and enc_pub_jwk is not null`,
+      [orgId,user.userId]
+    );
+    const activeDeviceCount = Number(keyStatus.rows[0]?.n || 0);
     return res.json({
       token,
       user: {
@@ -1501,9 +1348,10 @@ app.post("/auth/login", async (req, res) => {
         username: user.username,
         role: user.role,
         status: user.status || "Active",
-        hasPublicKey: !!user.publicKeySpkiB64,
+        hasPublicKey: activeDeviceCount > 0,
+        activeDeviceCount,
         lastLoginAt: user.lastLoginAt,
-        publicKeyRegisteredAt: user.publicKeyRegisteredAt,
+        publicKeyRegisteredAt: keyStatus.rows[0]?.last_key_at || null,
       },
     });
   } catch (e) {
@@ -1703,10 +1551,13 @@ app.post("/auth/setup-admin", async (req, res) => {
   }
 
   const org = await getOrg(orgId);
+  if (!org) return res.status(404).json({ error: "Organization not found" });
   const u = (org.users || []).find((x) => x.userId === t.user_id);
   if (!u) return res.status(404).json({ error: "User not found" });
 
   u.passwordHash = await hashPassword(newPassword);
+  u.passwordChangedAt = nowIso();
+  u.sessionVersion = Number(u.sessionVersion || 1) + 1;
   u.status = "Active";
 
   await saveOrg(orgId, org);
@@ -1718,103 +1569,32 @@ app.post("/auth/setup-admin", async (req, res) => {
 /* =========================================================
    ORG: register key + list users
 ========================================================= */
-app.post("/org/register-key", requireAuth, async (req, res) => {
-  try {
-    const { user, org } = req.qm;
-    const orgId = req.qm.tokenPayload.orgId;
-
-    const { publicKeySpkiB64, deviceId } = req.body;
-
-    if (!publicKeySpkiB64) {
-      return res.status(400).json({ error: "Missing publicKeySpkiB64" });
-    }
-
-    if (!deviceId) {
-      return res.status(400).json({ error: "Missing deviceId" });
-    }
-
-    /* =========================
-       ✅ SAVE IN POSTGRES (REAL SOURCE)
-    ========================= */
-   
-    await pool.query(
-      `
-      insert into qm_devices
-        (user_id, device_id, label, device_type, pub_jwk, created_at, last_seen_at, revoked)
-      values
-        ($1,$2,$3,$4,$5::jsonb, now(), now(), false)
-      on conflict (user_id, device_id) do update set
-        pub_jwk = excluded.pub_jwk,
-        last_seen_at = now(),
-        revoked = false
-      `,
-      [
-        user.userId,
-        deviceId,
-        "My Device",
-        "desktop",
-        JSON.stringify({
-          spki: publicKeySpkiB64
-        })
-      ]
-    );
-     await pool.query(`
-        INSERT INTO qm_recovery_vault
-        (user_id, token_id, token_verifier_hash, enc_wk_b64, iv_b64)
-        VALUES ($1, $2, $3, $4, $5)
-        ON CONFLICT (user_id) DO NOTHING
-      `, [
-        user.userId,
-        crypto.randomUUID(),             // token_id
-        crypto.createHash("sha256").update("vault").digest("hex"), // simple hash
-        publicKeySpkiB64,                // 🔥 TEMP: use pub key for now
-        "iv_placeholder"
-      ]);
-
-    /* =========================
-       (optional) keep JSON store
-    ========================= */
-
-    if (!org.devices) org.devices = [];
-
-    let device = org.devices.find(
-      d => d.deviceId === deviceId && d.userId === user.userId
-    );
-
-    if (!device) {
-      org.devices.push({
-        deviceId,
-        userId: user.userId,
-        publicKeySpkiB64,
-        status: "active",
-        createdAt: new Date().toISOString()
-      });
-    }
-
-    await saveOrg(orgId, org);
-
-    res.json({ ok: true });
-
-  } catch (err) {
-    console.error("register-key error:", err);
-    res.status(500).json({ error: "Internal server error" });
-  }
+app.post("/org/register-key", requireAuth, (_req, res) => {
+  return res.status(410).json({ error: "Legacy user-level key registration was removed. Use /api/devices/register." });
 });
 
-app.get("/org/users", requireAuth, (req, res) => {
-  const { org, user } = req.qm;
-  res.json({
-    users: (org.users || []).map((u) => ({
-      userId: u.userId,
-      username: u.username,
-      email: u.email || null,
-      role: u.role,
-      status: u.status || "Active",
-      publicKeySpkiB64: u.publicKeySpkiB64 || null,
-      hasPublicKey: !!u.publicKeySpkiB64,
-      isMe: u.userId === user.userId,
-    })),
-  });
+app.get("/org/users", requireAuth, async (req, res) => {
+  try {
+    const { org, user } = req.qm;
+    const orgId = req.qm.tokenPayload.orgId;
+    const ids = (org.users || []).map(u => String(u.userId));
+    const { rows } = ids.length ? await pool.query(
+      `select user_id, count(*) filter (where status='active' and revoked=false and enc_pub_jwk is not null)::int as active_key_devices
+         from qm_devices where org_id=$1 and user_id=any($2::text[]) group by user_id`,
+      [orgId, ids]
+    ) : { rows: [] };
+    const counts = new Map(rows.map(r => [String(r.user_id), Number(r.active_key_devices || 0)]));
+    return res.json({
+      users: (org.users || []).map(u => ({
+        userId: u.userId, username: u.username, email: u.email || null, role: u.role,
+        status: u.status || "Active", hasPublicKey: (counts.get(String(u.userId)) || 0) > 0,
+        activeDeviceCount: counts.get(String(u.userId)) || 0, isMe: u.userId === user.userId
+      }))
+    });
+  } catch (e) {
+    console.error("org/users failed:", e);
+    return res.status(500).json({ error: "Failed to load organization users" });
+  }
 });
 
 /* =========================================================
@@ -1856,7 +1636,7 @@ app.post("/admin/invites/generate", requireAuth, requireAdmin, async (req, res) 
     usedByUserId: null
   };
 
-  await audit(req, orgId, admin.userId, "invite_generate", { code, role, email: email || null, expiresAt });
+  await audit(req, orgId, admin.userId, "invite_generate", { invitePrefix: String(code).slice(0, 16), role, email: email || null, expiresAt });
   await saveOrg(orgId, org);
 
   res.json({ ok: true, code, role, email: email || null, expiresAt });
@@ -1869,20 +1649,65 @@ app.get("/admin/invites", requireAuth, requireAdmin, (req, res) => {
   res.json({ items });
 });
 
-app.get("/admin/users", requireAuth, requireAdmin, (req, res) => {
-  const { org } = req.qm;
-  res.json({
-    users: (org.users || []).map((u) => ({
-      userId: u.userId,
-      username: u.username,
-      email: u.email || null,
-      role: u.role,
-      status: u.status || "Active",
-      hasPublicKey: !!u.publicKeySpkiB64,
-      lastLoginAt: u.lastLoginAt || null,
-      publicKeyRegisteredAt: u.publicKeyRegisteredAt || null,
-    })),
-  });
+app.get("/admin/users", requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const { org } = req.qm;
+    const orgId = req.qm.tokenPayload.orgId;
+    const ids = (org.users || []).map(u => String(u.userId));
+    const { rows } = ids.length ? await pool.query(
+      `select user_id, count(*) filter (where status='active' and revoked=false and enc_pub_jwk is not null)::int as active_devices,
+              max(approved_at) as last_key_registered_at
+         from qm_devices where org_id=$1 and user_id=any($2::text[]) group by user_id`, [orgId, ids]
+    ) : { rows: [] };
+    const dev = new Map(rows.map(r => [String(r.user_id), r]));
+    return res.json({ users: (org.users || []).map(u => ({
+      userId:u.userId, username:u.username, email:u.email||null, role:u.role, status:u.status||"Active",
+      hasPublicKey:Number(dev.get(String(u.userId))?.active_devices||0)>0,
+      activeDeviceCount:Number(dev.get(String(u.userId))?.active_devices||0),
+      lastLoginAt:u.lastLoginAt||null, publicKeyRegisteredAt:dev.get(String(u.userId))?.last_key_registered_at||null
+    })) });
+  } catch (e) { console.error("admin users failed:", e); return res.status(500).json({ error:"Failed to load users" }); }
+});
+
+app.post("/admin/users", requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const orgId=req.qm.tokenPayload.orgId; const {org,user:admin}=req.qm;
+    const username=String(req.body?.username||"").trim();
+    const email=String(req.body?.email||"").trim().toLowerCase();
+    const password=String(req.body?.password||"");
+    const role=String(req.body?.role||"Member")==="Admin"?"Admin":"Member";
+    if(!username||!email||!password) return res.status(400).json({error:"username, email and password required"});
+    if(password.length<12) return res.status(400).json({error:"Password must be at least 12 characters"});
+    if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({error:"Invalid email"});
+    if((org.users||[]).some(u=>String(u.username||"").toLowerCase()===username.toLowerCase())) return res.status(409).json({error:"Username already exists"});
+    if((org.users||[]).some(u=>String(u.email||"").toLowerCase()===email)) return res.status(409).json({error:"Email already exists"});
+    const created={userId:nanoid(10),username,email,role,status:"Active",passwordHash:await hashPassword(password),createdAt:nowIso()};
+    org.users=Array.isArray(org.users)?org.users:[]; org.users.push(created);
+    await saveOrg(orgId,org); await audit(req,orgId,admin.userId,"admin_user_create",{targetUserId:created.userId,role});
+    return res.status(201).json({ok:true,user:{userId:created.userId,username,email,role,status:"Active"}});
+  } catch(e){console.error("admin create user failed:",e);return res.status(500).json({error:"Failed to create user"});}
+});
+
+app.delete("/admin/users/:userId", requireAuth, requireAdmin, async (req,res)=>{
+  try{
+    const orgId=req.qm.tokenPayload.orgId; const {org,user:admin}=req.qm; const targetId=String(req.params.userId||"");
+    if(targetId===String(admin.userId)) return res.status(400).json({error:"You cannot disable your own account"});
+    const target=(org.users||[]).find(u=>String(u.userId)===targetId); if(!target) return res.status(404).json({error:"User not found"});
+    target.status="Disabled"; target.disabledAt=nowIso(); target.disabledByUserId=admin.userId;
+    await pool.query(`update qm_devices set status='revoked',revoked=true where org_id=$1 and user_id=$2`,[orgId,targetId]);
+    await saveOrg(orgId,org); await audit(req,orgId,admin.userId,"admin_user_disable",{targetUserId:targetId});
+    return res.json({ok:true});
+  }catch(e){console.error("admin disable user failed:",e);return res.status(500).json({error:"Failed to disable user"});}
+});
+
+app.post("/admin/users/:userId/clear-key", requireAuth, requireAdmin, async (req,res)=>{
+  try{
+    const orgId=req.qm.tokenPayload.orgId; const {org,user:admin}=req.qm; const targetId=String(req.params.userId||"");
+    const target=(org.users||[]).find(u=>String(u.userId)===targetId); if(!target) return res.status(404).json({error:"User not found"});
+    await pool.query(`update qm_devices set status='revoked',revoked=true where org_id=$1 and user_id=$2`,[orgId,targetId]);
+    await audit(req,orgId,admin.userId,"admin_force_reenroll",{targetUserId:targetId});
+    return res.json({ok:true,message:"All devices revoked; user must re-enroll a device."});
+  }catch(e){console.error("admin force reenroll failed:",e);return res.status(500).json({error:"Failed to revoke devices"});}
 });
 
 /* =========================================================
@@ -1979,7 +1804,7 @@ app.post("/super/org-requests/:id/approve", requireAuth, requireSuperAdmin, asyn
   const reqRow = r1.rows[0];
   if (reqRow.status !== "pending") return res.status(409).json({ error: "Request is not pending" });
 
-  const org = await getOrg(orgId);
+  const org = (await getOrg(orgId)) || (await createOrg(orgId));
   org.users = org.users || [];
   org.audit = org.audit || [];
   org.policies = org.policies || defaultPolicies();
@@ -2107,6 +1932,7 @@ app.post("/super/org-requests/:id/resend-approval-email", requireAuth, requireSu
   const adminUserId = row.approved_admin_user_id;
 
   const org = await getOrg(orgId);
+  if (!org) return res.status(404).json({ error: "Approved organization no longer exists" });
   const admin = (org.users || []).find((u) => u.userId === adminUserId);
   const adminUsername = admin?.username || "admin";
 
@@ -2188,92 +2014,10 @@ app.post("/super/org-requests/:id/resend-reject-email", requireAuth, requireSupe
 });
 
 /* =========================================================
-   MESSAGES: create + inbox + fetch (durable in org JSON)
+   V3 message protocol (recipient-scoped relational storage)
 ========================================================= */
-app.post("/api/messages", requireAuth, async (req, res) => {
-  const orgId = req.qm.tokenPayload.orgId;
-  const { org, user } = req.qm;
+app.use("/api", messagesV3Routes({ requireAuth, getPublicBase }));
 
-  console.log("🔥 HEADERS:", req.headers);
-  console.log("🔥 BODY RAW:", req.body);
-  console.log("🔥 BODY TYPE:", typeof req.body);
-
-  const payload = req.body || {};
-
-  console.log("🔥 PAYLOAD:", payload);
-  console.log("🔥 FIELDS:", {
-    iv: payload.iv,
-    ciphertext: payload.ciphertext,
-    wrappedKeys: payload.wrappedKeys
-  });
-   
-  if (!payload.iv || !payload.ciphertext || !payload.wrappedKeys) {
-    return res.status(400).json({ error: "Invalid payload (iv, ciphertext, wrappedKeys required)" });
-  }
-
-  const pol = org.policies || defaultPolicies();
-  if (pol.forceAttachmentEncryption) {
-    if (payload.attachments != null && !Array.isArray(payload.attachments)) return res.status(400).json({ error: "attachments must be an array" });
-    const arr = Array.isArray(payload.attachments) ? payload.attachments : [];
-    for (const a of arr) if (!a || !a.iv || !a.ciphertext) return res.status(400).json({ error: "attachments must include iv + ciphertext for each file" });
-  }
-
-  const id = nanoid(10);
-  const createdAt = nowIso();
-  ensureKeyring(org);
-
-  const { version, kekBytes } = getActiveKek(org);
-
-  const attachmentsArr = Array.isArray(payload.attachments) ? payload.attachments : [];
-  const attachmentsTotalBytes = attachmentsArr.reduce((sum, a) => sum + Number(a?.size || 0), 0);
-
-  const sealed = sealWithKek(kekBytes, {
-    iv: payload.iv,
-    ciphertext: payload.ciphertext,
-    aad: payload.aad || "gmail",
-    wrappedKeys: payload.wrappedKeys,
-    attachments: attachmentsArr,
-  });
-
-  org.messages = org.messages || {};
-  org.messages[id] = {
-    createdAt,
-    kekVersion: version,
-    sealed,
-    createdByUserId: user.userId,
-    createdByUsername: user.username,
-  };
-
-  await audit(req, orgId, user.userId, "encrypt_store", {
-    msgId: id,
-    kekVersion: version,
-    attachmentCount: attachmentsArr.length,
-    attachmentsTotalBytes,
-  });
-
- const { rows: validDevices } = await pool.query(
-  `select device_id
-   from qm_devices
-   where user_id = $1 and revoked = false`,
-  [user.userId]
-);
-
-const validDeviceIds = new Set(validDevices.map(d => d.device_id));
-   
-   for (const deviceId of Object.keys(payload.wrappedKeys || {})) {
-     if (!validDeviceIds.has(deviceId)) {
-       return res.status(400).json({
-         error: `Invalid or revoked device in wrappedKeys: ${deviceId}`
-       });
-     }
-   }
-   
-  await saveOrg(orgId, org);
-
-  const base = getPublicBase(req);
-  const url = `${base}/m/${id}`;
-  res.json({ id, url, kekVersion: version });
-});
 
 app.get("/super/companies", requireAuth, requireSuperAdmin, async (_req, res) => {
   const { rows } = await pool.query(`
@@ -2328,249 +2072,6 @@ app.get("/super/companies/:companyId/orgs", requireAuth, requireSuperAdmin, asyn
   });
 });
 
-app.get("/api/inbox", requireAuth, async (req, res) => {
-  try {
-    const { org, user } = req.qm;
-
-    const items = [];
-
-    for (const [id, msg] of Object.entries(org.messages || {})) {
-      items.push({
-        id,
-        createdAt: msg.createdAt,
-        from: msg.createdByUsername || "unknown",
-        attachmentCount: msg.sealed?.attachments?.length || 0
-      });
-    }
-
-    // newest first
-    items.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-
-    res.json({ items });
-
-  } catch (e) {
-    console.error("inbox error:", e);
-    res.status(500).json({ error: "Failed to load inbox" });
-  }
-});
-
-app.get("/api/messages/:id", requireAuth, async (req, res) => {
-  try {
-    const { user, org } = req.qm;
-    const messageId = req.params.id;
-
-    const deviceId = req.headers["x-qm-device-id"];
-
-      if (!deviceId) {
-        return res.status(400).json({ error: "Missing device ID" });
-      }
-      
-      const { rows } = await pool.query(
-        `select device_id, revoked, status
-         from qm_devices
-         where user_id = $1 and device_id = $2
-         limit 1`,
-        [user.userId, deviceId]
-      );
-      
-      const dbDevice = rows[0];
-      
-      if (!dbDevice) {
-        return res.status(403).json({ error: "Device not registered" });
-      }
-      
-      if (dbDevice.revoked || dbDevice.status !== "active") {
-        return res.status(403).json({ error: "Device not trusted" });
-      }
-   
-    /* =========================
-       📦 FETCH MESSAGE
-    ========================= */
-
-    const msg = org.messages?.[messageId];
-
-    if (!msg) {
-      return res.status(404).json({ error: "Message not found" });
-    }
-
-    /* =========================
-       🔓 UNSEAL MESSAGE
-    ========================= */
-
-    const kv = String(msg.kekVersion || org.keyring?.active || "1");
-    const kk = getKekByVersion(org, kv);
-
-    if (!kk) {
-      return res.status(500).json({ error: "KEK not found" });
-    }
-
-    let decrypted;
-    try {
-      decrypted = openWithKek(kk.kekBytes, msg.sealed);
-    } catch {
-      return res.status(500).json({ error: "Failed to decrypt message" });
-    }
-
-    /* =========================
-       🔐 DEVICE ACCESS CHECK
-    ========================= */
-
-    const recoveryMode = req.query.mode === "recovery";
-
-   if (!recoveryMode) {
-     const wrappedKey = decrypted.wrappedKeys?.[deviceId];
-   
-     if (!wrappedKey) {
-       return res.status(403).json({
-         error: "No access to this message (device not authorized)"
-       });
-     }
-   
-     return res.json({
-       iv: decrypted.iv,
-       ciphertext: decrypted.ciphertext,
-       aad: decrypted.aad,
-       wrappedDek: wrappedKey,
-       attachments: decrypted.attachments || []
-     });
-   }
-   
-   /* =========================
-      🔐 RECOVERY MODE — Admin only
-   ========================= */
-
-   // Only admins can use recovery mode
-   const requestingUser = org.users?.[req.qm.user.userId];
-   if (!requestingUser || !["Admin", "SuperAdmin"].includes(requestingUser.role)) {
-     return res.status(403).json({ error: "Recovery mode requires Admin role" });
-   }
-
-   // Must have an approved recovery request in the database
-   const { rows: recoveryRows } = await pool.query(
-     `SELECT * FROM qm_recovery_requests 
-      WHERE user_id = $1 AND status = 'approved'
-      ORDER BY created_at DESC LIMIT 1`,
-     [req.qm.user.userId]
-   );
-
-   if (!recoveryRows.length) {
-     return res.status(403).json({ error: "No approved recovery request found" });
-   }
-
-   return res.json({
-     iv: decrypted.iv,
-     ciphertext: decrypted.ciphertext,
-     aad: decrypted.aad,
-     wrappedKeys: decrypted.wrappedKeys,
-     attachments: decrypted.attachments || []
-   });
-
-  } catch (err) {
-    console.error("message fetch error:", err);
-    res.status(500).json({ error: "Internal server error" });
-  }
-});
-
-
-app.post("/api/messages/:id/add-device-key", requireAuth, async (req, res) => {
-  try {
-    const { org } = req.qm;
-    const messageId = req.params.id;
-    const deviceId = req.headers["x-qm-device-id"];
-    const { wrappedKey } = req.body;
-
-    console.log("🔥 ADD DEVICE KEY:", {
-      messageId,
-      deviceId,
-      wrappedKeyLength: wrappedKey?.length
-    });
-    const msg = org.messages?.[messageId];
-    if (!msg) return res.status(404).json({ error: "Message not found" });
-
-    const kv = String(msg.kekVersion || org.keyring?.active || "1");
-    const kk = getKekByVersion(org, kv);
-
-    const decrypted = openWithKek(kk.kekBytes, msg.sealed);
-
-    /* 🔥 FIX 1: ENSURE wrappedKeys exists */
-    if (!decrypted.wrappedKeys) {
-      decrypted.wrappedKeys = {};
-    }
-
-    console.log("🔥 BEFORE:", Object.keys(decrypted.wrappedKeys));
-
-    /* 🔥 FIX 2: ADD DEVICE KEY */
-    decrypted.wrappedKeys[deviceId] = wrappedKey;
-
-    console.log("🔥 AFTER:", Object.keys(decrypted.wrappedKeys));
-
-    /* 🔥 FIX 3: SAVE BACK */
-    msg.sealed = sealWithKek(kk.kekBytes, decrypted);
-
-    await saveOrg(req.qm.tokenPayload.orgId, org);
-
-    return res.json({ ok: true });
-
-  } catch (err) {
-    console.error("add-device-key error:", err);
-    res.status(500).json({ error: "Failed to add device key" });
-  }
-});
-
-/* =========================================================
-   REWRAP FOR NEW DEVICE (CRITICAL)
-========================================================= */
-app.post("/api/messages/:id/rewrap", requireAuth, async (req, res) => {
-  try {
-    const { org } = req.qm;
-    const messageId = req.params.id;
-
-    const msg = org.messages?.[messageId];
-
-    if (!msg) {
-      return res.status(404).json({ error: "Message not found" });
-    }
-
-    const kv = String(msg.kekVersion || org.keyring?.active || "1");
-    const kk = getKekByVersion(org, kv);
-
-    if (!kk) {
-      return res.status(500).json({ error: "KEK not found" });
-    }
-
-    let decrypted;
-    try {
-      decrypted = openWithKek(kk.kekBytes, msg.sealed);
-    } catch (e) {
-      console.error("❌ Unseal failed:", e);
-      return res.status(500).json({ error: "Failed to decrypt message" });
-    }
-
-    // 🔥 CRITICAL FIX
-    if (!decrypted?.wrappedKeys) {
-      return res.status(200).json({
-        warning: "No wrappedKeys found",
-        iv: decrypted.iv,
-        ciphertext: decrypted.ciphertext,
-        aad: decrypted.aad,
-        wrappedKeys: {},
-        attachments: decrypted.attachments || []
-      });
-    }
-
-    return res.json({
-      iv: decrypted.iv,
-      ciphertext: decrypted.ciphertext,
-      aad: decrypted.aad,
-      wrappedKeys: decrypted.wrappedKeys,
-      attachments: decrypted.attachments || []
-    });
-
-  } catch (err) {
-    console.error("❌ Rewrap error:", err);
-    res.status(500).json({ error: "Rewrap failed" });
-  }
-});
    
 /* =========================================================
    Portal static + routes + outlook addin 

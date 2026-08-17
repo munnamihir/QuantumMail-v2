@@ -35,16 +35,29 @@ export async function getOrg(orgId) {
     `select data from qm_org_store where org_id=$1 limit 1`,
     [orgId]
   );
-  if (!rows.length) {
-    // create empty org if missing (optional)
-    const org = { orgId, users: [], audit: [], createdAt: new Date().toISOString() };
-    await pool.query(
-      `insert into qm_org_store (org_id, data, updated_at) values ($1,$2::jsonb, now())`,
-      [orgId, JSON.stringify(org)]
-    );
-    return org;
-  }
+  if (!rows.length) return null;
   return canonicalOrgJson(rows[0].data);
+}
+
+export async function createOrg(orgId, seed = {}) {
+  const cleanId = String(orgId || "").trim();
+  if (!cleanId) throw new Error("orgId is required");
+  const org = {
+    orgId: cleanId,
+    users: [],
+    audit: [],
+    createdAt: new Date().toISOString(),
+    ...seed,
+  };
+  const { rows } = await pool.query(
+    `insert into qm_org_store (org_id, data, updated_at)
+     values ($1,$2::jsonb,now())
+     on conflict (org_id) do nothing
+     returning data`,
+    [cleanId, JSON.stringify(org)]
+  );
+  if (rows.length) return canonicalOrgJson(rows[0].data);
+  return getOrg(cleanId);
 }
 
 export async function saveOrg(orgId, org) {

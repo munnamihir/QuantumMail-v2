@@ -1,4 +1,3 @@
-
 <?xml version="1.0" encoding="UTF-8"?>
 <OfficeApp
   xmlns="http://schemas.microsoft.com/office/appforoffice/1.1"
@@ -8,20 +7,20 @@
   xsi:type="MailApp">
 
   <Id>8c2b2ad1-5d73-4e26-a2c8-0f7b3a4b3b55</Id>
-  <Version>1.0.0</Version>
+  <Version>3.0.0.0</Version>
   <ProviderName>QuantumMail</ProviderName>
   <DefaultLocale>en-US</DefaultLocale>
   <DisplayName DefaultValue="QuantumMail"/>
   <Description DefaultValue="Encrypt email body + attachments into a secure QuantumMail link (recipient-bound)."/>
 
   <!-- Optional icons (safe to leave even if paths 404) -->
-  <IconUrl DefaultValue="https://quantummail-v2.onrender.com/portal/assets/qm-icon-32.png"/>
-  <HighResolutionIconUrl DefaultValue="https://quantummail-v2.onrender.com/portal/assets/qm-icon-64.png"/>
+  <IconUrl DefaultValue="https://quantummail-v3.onrender.com/portal/assets/qm-icon-32.png"/>
+  <HighResolutionIconUrl DefaultValue="https://quantummail-v3.onrender.com/portal/assets/qm-icon-64.png"/>
 
-  <SupportUrl DefaultValue="https://quantummail-v2.onrender.com/portal/index.html"/>
+  <SupportUrl DefaultValue="https://quantummail-v3.onrender.com/portal/index.html"/>
 
   <AppDomains>
-    <AppDomain>https://quantummail-v2.onrender.com</AppDomain>
+    <AppDomain>https://quantummail-v3.onrender.com</AppDomain>
   </AppDomains>
 
   <Hosts>
@@ -37,7 +36,7 @@
   <FormSettings>
     <Form xsi:type="ItemRead">
       <DesktopSettings>
-        <SourceLocation DefaultValue="https://quantummail-v2.onrender.com/outlook-addin/src/taskpane.html"/>
+        <SourceLocation DefaultValue="https://quantummail-v3.onrender.com/outlook-addin/src/taskpane.html"/>
       </DesktopSettings>
     </Form>
   </FormSettings>
@@ -91,14 +90,14 @@
 
     <Resources>
       <bt:Images>
-        <bt:Image id="residIcon16" DefaultValue="https://quantummail-v2.onrender.com/portal/assets/qm-icon-16.png"/>
-        <bt:Image id="residIcon32" DefaultValue="https://quantummail-v2.onrender.com/portal/assets/qm-icon-32.png"/>
-        <bt:Image id="residIcon80" DefaultValue="https://quantummail-v2.onrender.com/portal/assets/qm-icon-80.png"/>
+        <bt:Image id="residIcon16" DefaultValue="https://quantummail-v3.onrender.com/portal/assets/qm-icon-16.png"/>
+        <bt:Image id="residIcon32" DefaultValue="https://quantummail-v3.onrender.com/portal/assets/qm-icon-32.png"/>
+        <bt:Image id="residIcon80" DefaultValue="https://quantummail-v3.onrender.com/portal/assets/qm-icon-80.png"/>
       </bt:Images>
 
       <bt:Urls>
-        <bt:Url id="residTaskpaneUrl" DefaultValue="https://quantummail-v2.onrender.com/outlook-addin/src/taskpane.html"/>
-        <bt:Url id="residCommandsUrl" DefaultValue="https://quantummail-v2.onrender.com/outlook-addin/src/commands.html"/>
+        <bt:Url id="residTaskpaneUrl" DefaultValue="https://quantummail-v3.onrender.com/outlook-addin/src/taskpane.html"/>
+        <bt:Url id="residCommandsUrl" DefaultValue="https://quantummail-v3.onrender.com/outlook-addin/src/commands.html"/>
       </bt:Urls>
 
       <bt:ShortStrings>

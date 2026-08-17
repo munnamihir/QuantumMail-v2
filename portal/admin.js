@@ -5,18 +5,18 @@ const $ = (id) => document.getElementById(id);
    Storage (ONE source of truth)
 ========================================================= */
 function getToken() {
-  return localStorage.getItem("qm_token") || "";
+  return sessionStorage.getItem("qm_token") || "";
 }
 function getUser() {
-  try { return JSON.parse(localStorage.getItem("qm_user") || "null"); }
+  try { return JSON.parse(sessionStorage.getItem("qm_user") || "null"); }
   catch { return null; }
 }
 function clearSession() {
-  localStorage.removeItem("qm_token");
-  localStorage.removeItem("qm_user");
-  localStorage.removeItem("qm_role");
-  localStorage.removeItem("qm_orgId");
-  localStorage.removeItem("qm_username");
+  sessionStorage.removeItem("qm_token");
+  sessionStorage.removeItem("qm_user");
+  sessionStorage.removeItem("qm_role");
+  sessionStorage.removeItem("qm_orgId");
+  sessionStorage.removeItem("qm_username");
 
   // cleanup old stuff you used earlier
   sessionStorage.removeItem("qm_admin_token");
@@ -222,8 +222,8 @@ async function createUser() {
   await api("/admin/users", { method: "POST", body: { username, email, password, role } });
 
   // Store so you can re-use later (Join tab or elsewhere)
-  localStorage.setItem("qm_last_created_username", username);
-  localStorage.setItem("qm_last_created_email", email);
+  sessionStorage.setItem("qm_last_created_username", username);
+  sessionStorage.setItem("qm_last_created_email", email);
 
   ok("usersOk", `User created ✅ (${username})`);
 

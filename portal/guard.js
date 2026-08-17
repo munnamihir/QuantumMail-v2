@@ -1,23 +1,23 @@
 // portal/guard.js
 
 export function getToken() {
-  return localStorage.getItem("qm_token") || "";
+  return sessionStorage.getItem("qm_token") || "";
 }
 
 export function getUser() {
   try {
-    return JSON.parse(localStorage.getItem("qm_user") || "null");
+    return JSON.parse(sessionStorage.getItem("qm_user") || "null");
   } catch {
     return null;
   }
 }
 
 export function logout() {
-  localStorage.removeItem("qm_token");
-  localStorage.removeItem("qm_user");
-  localStorage.removeItem("qm_role");
-  localStorage.removeItem("qm_orgId");
-  localStorage.removeItem("qm_username");
+  sessionStorage.removeItem("qm_token");
+  sessionStorage.removeItem("qm_user");
+  sessionStorage.removeItem("qm_role");
+  sessionStorage.removeItem("qm_orgId");
+  sessionStorage.removeItem("qm_username");
   location.href = "/portal/index.html";
 }
 
@@ -56,7 +56,7 @@ export async function requireAuth({ role = null } = {}) {
     const user = me?.user || getUser();
 
     // keep fresh
-    if (user) localStorage.setItem("qm_user", JSON.stringify(user));
+    if (user) sessionStorage.setItem("qm_user", JSON.stringify(user));
 
     if (role && user?.role !== role && !(role === "Admin" && user?.role === "SuperAdmin")) {
       // allow SuperAdmin to pass Admin pages

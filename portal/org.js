@@ -272,9 +272,9 @@
     sessionStorage.removeItem(SS_SUPER);
     sessionStorage.removeItem(SS_TOKEN);
     sessionStorage.removeItem(SS_BASE);
-    localStorage.removeItem(LS_SUPER);
-    localStorage.removeItem(LS_TOKEN);
-    localStorage.removeItem(LS_BASE);
+    sessionStorage.removeItem(LS_SUPER);
+    sessionStorage.removeItem(LS_TOKEN);
+    sessionStorage.removeItem(LS_BASE);
 
     window.location.href = "/portal/index.html";
   }
@@ -289,9 +289,9 @@
     }
     sessionStorage.setItem(SS_BASE, b);
 
-    localStorage.setItem(LS_SUPER, t || "");
-    localStorage.setItem(LS_TOKEN, t || "");
-    localStorage.setItem(LS_BASE, b);
+    sessionStorage.setItem(LS_SUPER, t || "");
+    sessionStorage.setItem(LS_TOKEN, t || "");
+    sessionStorage.setItem(LS_BASE, b);
 
     toast("Saved token");
   });
@@ -300,13 +300,13 @@
     const t =
       sessionStorage.getItem(SS_SUPER) ||
       sessionStorage.getItem(SS_TOKEN) ||
-      localStorage.getItem(LS_SUPER) ||
-      localStorage.getItem(LS_TOKEN) ||
+      sessionStorage.getItem(LS_SUPER) ||
+      sessionStorage.getItem(LS_TOKEN) ||
       "";
 
     const b =
       sessionStorage.getItem(SS_BASE) ||
-      localStorage.getItem(LS_BASE) ||
+      sessionStorage.getItem(LS_BASE) ||
       "";
 
     if (tokenEl) tokenEl.value = t;
@@ -326,13 +326,13 @@
     const t =
       sessionStorage.getItem(SS_SUPER) ||
       sessionStorage.getItem(SS_TOKEN) ||
-      localStorage.getItem(LS_SUPER) ||
-      localStorage.getItem(LS_TOKEN) ||
+      sessionStorage.getItem(LS_SUPER) ||
+      sessionStorage.getItem(LS_TOKEN) ||
       "";
 
     const b =
       sessionStorage.getItem(SS_BASE) ||
-      localStorage.getItem(LS_BASE) ||
+      sessionStorage.getItem(LS_BASE) ||
       "";
 
     if (tokenEl) tokenEl.value = t;
