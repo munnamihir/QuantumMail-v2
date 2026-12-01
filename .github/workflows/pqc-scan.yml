@@ -1,0 +1,31 @@
+# Copy to .github/workflows/pqc-scan.yml in another repository.
+# Start in inventory-only mode; turn on gating once findings are reviewed.
+name: Cryptography inventory
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  cryptoscan:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Discover crypto assets
+        uses: munnamihir/cryptoscan-pqc@v1.2.0
+        with:
+          path: .
+          output: cbom.json
+          artifact-name: cryptoscan-cbom
+          dashboard: "true"
+          fail-on-vulnerable: "false"
+
+# This workflow uploads two artifacts:
+# - cryptoscan-cbom (CycloneDX 1.6 JSON)
+# - cryptoscan-cbom-dashboard (open-in-browser HTML)
+# Both remain in the GitHub Actions run's Artifacts section.
